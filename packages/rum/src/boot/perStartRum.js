@@ -2,7 +2,8 @@ import {
   createBoundedBuffer,
   display,
   canUseEventBridge,
-  displayAlreadyInitializedError,
+  catchUserErrors,
+  monitorError,
   willSyntheticsInjectRum,
   noop,
   timeStampNow,
@@ -15,8 +16,9 @@ import {
   getEventBridge,
   getType
 } from '@cloudcare/browser-core'
-import { validateAndBuildRumConfiguration } from '../domain/configuration'
+import { prepareReplayCanvasConfiguration, validateAndBuildRumConfiguration } from '../domain/configuration'
 import { getPluginsTelemetry, validatePlugins } from '../domain/plugins'
+import { callInitCallback, reportInitError, reportAlreadyInitialized } from './initCallbacks'
 
 export function createPreStartStrategy(
   rumPublicApiOptions,
@@ -28,7 +30,7 @@ export function createPreStartStrategy(
   var startCompressionWorker = rumPublicApiOptions.startCompressionWorker
   var overrideInitConfiguration = rumPublicApiOptions.overrideInitConfiguration
   var bufferApiCalls = createBoundedBuffer()
-  var remoteConfigrationCallbacks = createBoundedBuffer()
+  var remoteConfigurationCallbacks = createBoundedBuffer()
   var firstStartViewCall
 
   var compressionWorker
@@ -37,11 +39,11 @@ export function createPreStartStrategy(
   var cachedConfiguration
   var cachedRemoteConfiguration
   var hasStarted
-  var initializationPending
-  var pluginsRequireManualViewTracking
+  var pendingAttempt
+  var workerFailed = false
   var resourceTrackerManager = rumPublicApiOptions.resourceTrackerManager
   function tryStartRum() {
-    if (hasStarted || !cachedInitConfiguration || !cachedConfiguration) {
+    if (hasStarted || workerFailed || !cachedInitConfiguration || !cachedConfiguration) {
       return
     }
 
@@ -61,17 +63,35 @@ export function createPreStartStrategy(
       initialViewOptions = firstStartViewCall.options
     }
 
+    hasStarted = true
     var startRumResult = doStartRum(
       cachedConfiguration,
       compressionWorker,
       initialViewOptions
     )
-    hasStarted = true
 
     bufferApiCalls.drain(startRumResult)
   }
 
-  function doInit(initConfiguration, remoteConfiguration) {
+  function fail(attempt, code, message) {
+    if (pendingAttempt !== attempt) return
+    attempt.$rConfigurationReadyCallbacks = undefined
+    pendingAttempt = undefined
+    if (code === 'worker_initialization_failed') workerFailed = true
+    reportInitError(attempt, code, message)
+  }
+
+  function run(attempt, callback) {
+    if (pendingAttempt !== attempt) return
+    try {
+      callback()
+    } catch (error) {
+      fail(attempt, 'initialization_failed', 'An error occurred while initializing RUM.')
+      monitorError(error)
+    }
+  }
+
+  function doInit(attempt, initConfiguration, remoteConfiguration, remoteError) {
     var eventBridgeAvailable = canUseEventBridge()
     if (eventBridgeAvailable) {
       initConfiguration = overrideInitConfigurationForBridge(initConfiguration)
@@ -83,11 +103,7 @@ export function createPreStartStrategy(
     // Update the exposed initConfiguration to reflect the bridge and remote configuration overrides
     cachedInitConfiguration = initConfiguration
     cachedRemoteConfiguration = remoteConfiguration
-    remoteConfigrationCallbacks.drain(cachedRemoteConfiguration)
-    if (cachedConfiguration) {
-      displayAlreadyInitializedError('DATAFLUX_RUM', initConfiguration)
-      return
-    }
+    remoteConfigurationCallbacks.drain(cachedRemoteConfiguration)
     var telemetryConfiguration = deepClone(initConfiguration)
     if (initConfiguration.plugins) {
       telemetryConfiguration.plugins = getPluginsTelemetry(
@@ -97,16 +113,35 @@ export function createPreStartStrategy(
     addTelemetryConfiguration(telemetryConfiguration)
     var configuration = validateAndBuildRumConfiguration(initConfiguration)
     if (!configuration) {
-      initializationPending = false
+      fail(attempt, 'invalid_configuration', 'Invalid RUM configuration.')
       return
+    }
+
+    if (rumPublicApiOptions.onConfigurationReady) {
+      rumPublicApiOptions.onConfigurationReady(configuration)
     }
 
     if (!eventBridgeAvailable && !configuration.sessionStoreStrategyType) {
       display.warn(
         'No storage available for session. We will not send any data.'
       )
-      initializationPending = false
+      fail(attempt, 'storage_unavailable', 'No storage available for the RUM session.')
       return
+    }
+
+    var prepared = false
+    var workerReady = true
+    function notifyIfReady() {
+      if (!prepared || !workerReady || pendingAttempt !== attempt) return
+      pendingAttempt = undefined
+      const result = { remoteConfiguration: 'disabled' }
+      if (remoteError) {
+        result.remoteConfiguration = 'fallback'
+        result.remoteConfigurationError = remoteError
+      } else if (remoteConfiguration !== undefined) {
+        result.remoteConfiguration = 'applied'
+      }
+      callInitCallback(attempt, 'onInitSuccess', result)
     }
 
     if (
@@ -115,38 +150,46 @@ export function createPreStartStrategy(
       !eventBridgeAvailable &&
       startCompressionWorker
     ) {
-      compressionWorker = startCompressionWorker(
-        configuration,
-        'RUM',
-        // Worker initialization can fail asynchronously, especially in Firefox where even CSP
-        // issues are reported asynchronously. For now, the SDK will continue its execution even if
-        // data won't be sent to Datadog. We could improve this behavior in the future.
-        noop
-      )
-      if (!compressionWorker) {
-        // The compression worker starter should have logged an error message explaining the issue
-        initializationPending = false
+      workerReady = false
+      function onWorkerError(reason) {
+        fail(attempt, 'worker_initialization_failed', reason || 'Unable to create the RUM compression Worker.')
+      }
+      compressionWorker = startCompressionWorker(configuration, 'RUM', onWorkerError, undefined, function () {
+        workerReady = true
+        notifyIfReady()
+      })
+      if (!compressionWorker || workerFailed) {
+        onWorkerError()
         return
       }
     }
 
+    // Let plugins queue the initial manual View before collection starts.
+    const callbacks = attempt.$rConfigurationReadyCallbacks
+    attempt.$rConfigurationReadyCallbacks = undefined
+    callbacks.forEach(function (callback) {
+      catchUserErrors(callback, 'Plugin configuration callback threw an error:')()
+    })
     cachedConfiguration = configuration
-    initializationPending = false
-    // Instrumuent fetch to track network requests
-    // This is needed in case the consent is not granted and some cutsomer
-    // library (Apollo Client) is storing uninstrumented fetch to be used later
-    // The subscrption is needed so that the instrumentation process is completed
+    // Instrument fetch before returning so libraries can cache the wrapped function.
     initFetchObservable().subscribe(noop)
     tryStartRum()
+    // The handshake gates the notification. Collection starts as soon as the Worker exists.
+    prepared = true
+    notifyIfReady()
   }
 
   return {
     init: function (initConfiguration, publicApi) {
+      if (workerFailed) return
       if (!initConfiguration) {
         display.error('Missing configuration')
         return
       }
-      // Set the experimental feature flags as early as possible, so we can use them in most places
+      if (pendingAttempt || cachedConfiguration) {
+        reportAlreadyInitialized(initConfiguration)
+        return
+      }
 
       // If we are in a Synthetics test configured to automatically inject a RUM instance, we want
       // to completely discard the customer application RUM instance by ignoring their init() call.
@@ -154,37 +197,40 @@ export function createPreStartStrategy(
       // internal `ignoreInitIfSyntheticsWillInjectRum` option is here to bypass this condition.
       if (ignoreInitIfSyntheticsWillInjectRum && willSyntheticsInjectRum()) {
         cachedInitConfiguration = initConfiguration
-        return
-      }
-      if (initializationPending || cachedConfiguration) {
-        displayAlreadyInitializedError('DATAFLUX_RUM', initConfiguration)
+        reportInitError(initConfiguration, 'initialization_ignored', 'RUM initialization was delegated to Synthetics.')
         return
       }
       // Expose the accepted configuration regardless of initialization success.
+      initConfiguration = prepareReplayCanvasConfiguration(initConfiguration)
       cachedInitConfiguration = initConfiguration
-      if (!validatePlugins(initConfiguration.plugins)) {
-        return
+      const attempt = pendingAttempt = {
+        onInitSuccess: initConfiguration.onInitSuccess,
+        onInitError: initConfiguration.onInitError,
+        $rConfigurationReadyCallbacks: []
       }
-      initializationPending = true
-      if (rumPublicApiOptions.onInit) {
-        rumPublicApiOptions.onInit(initConfiguration, publicApi)
-      }
-      pluginsRequireManualViewTracking =
-        !!initConfiguration.plugins &&
-        initConfiguration.trackViewsManually === true
-      if (initConfiguration.remoteConfiguration) {
-        fetchAndApplyRemoteConfiguration(
-          initConfiguration,
-          function (remoteInitConfiguration, remoteConfiguration) {
-            if (pluginsRequireManualViewTracking) {
-              remoteInitConfiguration.trackViewsManually = true
-            }
-            doInit(remoteInitConfiguration, remoteConfiguration)
-          }
-        )
-      } else {
-        doInit(initConfiguration)
-      }
+      run(attempt, function () {
+        if (!validatePlugins(initConfiguration.plugins)) {
+          fail(attempt, 'invalid_plugins', 'Invalid RUM plugins configuration.')
+          return
+        }
+        if (rumPublicApiOptions.onInit) {
+          rumPublicApiOptions.onInit(initConfiguration, publicApi, function (callback) {
+            if (attempt.$rConfigurationReadyCallbacks) attempt.$rConfigurationReadyCallbacks.push(callback)
+          })
+        }
+        const pluginsRequireManualViewTracking =
+          !!initConfiguration.plugins && initConfiguration.trackViewsManually === true
+        if (initConfiguration.remoteConfiguration) {
+          fetchAndApplyRemoteConfiguration(initConfiguration, function (resolved, remote, error) {
+            run(attempt, function () {
+              if (pluginsRequireManualViewTracking) resolved.trackViewsManually = true
+              doInit(attempt, resolved, remote, error)
+            })
+          })
+        } else {
+          doInit(attempt, initConfiguration)
+        }
+      })
     },
 
     getInitConfiguration: function () {
@@ -192,10 +238,11 @@ export function createPreStartStrategy(
     },
     getRemoteConfiguration: function (callback) {
       if (getType(callback) === 'function') {
+        callback = catchUserErrors(callback, 'getRemoteConfiguration callback threw an error:')
         if (cachedRemoteConfiguration) {
           callback(cachedRemoteConfiguration)
         } else {
-          remoteConfigrationCallbacks.add(callback)
+          remoteConfigurationCallbacks.add(callback)
         }
       }
     },

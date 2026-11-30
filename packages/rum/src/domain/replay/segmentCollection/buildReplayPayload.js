@@ -1,21 +1,31 @@
-import { objectEntries, each } from '@cloudcare/browser-core'
+import { objectEntries, each, computeBytesCount } from '@cloudcare/browser-core'
+
+// FormData chooses its own boundary. Budget the maximum 70 bytes at each
+// delimiter so the synchronous exit path never needs to encode the body twice.
+const PART_BYTES = 70 + '--\r\nContent-Disposition: form-data; name=""\r\n\r\n\r\n'.length
+const CLOSING_BYTES = 70 + '----\r\n'.length
+const FILE_HEADER_BYTES = '; filename=""\r\nContent-Type: application/octet-stream'.length
+
+function fieldBytes(value, header) {
+  const normalized = value.replace(/\r\n|\r|\n/g, '\r\n')
+  return computeBytesCount(header ? normalized.replace(/["\r\n]/g, '%XX') : normalized)
+}
 
 export function buildReplayPayload(data, metadata, rawSegmentBytesCount) {
-  var formData = new FormData()
-  formData.append(
-    'segment',
-    new Blob([data], {
-      type: 'application/octet-stream'
-    }),
-    metadata.session.id + '-' + metadata.start
-  )
+  const formData = new FormData()
+  const segment = new Blob([data], { type: 'application/octet-stream' })
+  const filename = metadata.session.id + '-' + metadata.start
+  formData.append('segment', segment, filename)
+  let exitBytes = CLOSING_BYTES + PART_BYTES + FILE_HEADER_BYTES + 'segment'.length +
+    fieldBytes(filename, true) + segment.size
 
-  toFormEntries(metadata, function (key, value) {
+  function appendField(key, value) {
     formData.append(key, value)
-  })
-  formData.append('raw_segment_size', rawSegmentBytesCount)
-
-  return { data: formData, bytesCount: data.byteLength }
+    exitBytes += PART_BYTES + fieldBytes(key, true) + fieldBytes(value, false)
+  }
+  toFormEntries(metadata, appendField)
+  appendField('raw_segment_size', String(rawSegmentBytesCount))
+  return { data: formData, bytesCount: segment.size, $rExitBytesCount: exitBytes }
 }
 
 export function toFormEntries(input, onEntry, prefix) {

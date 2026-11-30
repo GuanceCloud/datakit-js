@@ -20,6 +20,7 @@
         "karma-browserstack-launcher": "1.6.0",
         "karma-chrome-launcher": "3.2.0",
         "karma-coverage-istanbul-reporter": "3.0.3",
+        "karma-firefox-launcher": "^2.1.3",
         "karma-jasmine": "4.0.2",
         "karma-junit-reporter": "2.0.1",
         "karma-sourcemap-loader": "0.4.0",
@@ -28,6 +29,7 @@
         "lerna": "^8.1.2",
         "npm-run-all": "^4.1.5",
         "proper-lockfile": "4.1.2",
+        "terser": "5.39.0",
         "typescript": "5.8.3",
         "webpack": "5.91.0",
         "webpack-cli": "5.1.4",
@@ -70,10 +72,14 @@
         "test:unit": "node ./scripts/test-unit.js",
         "test:unit:file": "node ./scripts/test-unit.js --spec",
         "test:unit:grep": "node ./scripts/test-unit.js --grep",
+        "test:exports:public": "node ./scripts/test-public-package-exports.js",
+        "test:types:public": "tsc --project test/types/public-api.tsconfig.json",
         "test:exports:frameworks": "node ./scripts/test-framework-package-exports.js",
         "test:types:frameworks": "tsc --project test/types/framework-plugins.tsconfig.json",
         "test:release-scripts": "node scripts/release/check-webgl-publish-contract.test.js && node scripts/release/get-version-force-publish.test.js && node scripts/publish-oss-base.test.js",
-        "test:unit:watch": "npm run test:unit --no-single-run"
+        "test:unit:watch": "npm run test:unit --no-single-run",
+        "test:map:bundle": "node scripts/test-map-worker-bundle.js && karma start test/map-compat/karma.conf.js",
+        "test:build:esm": "node scripts/optimize-esm.test.js"
     },
     "keywords": [
         "dataflux",

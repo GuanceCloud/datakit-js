@@ -270,6 +270,13 @@ describe('recorderApi', () => {
     expect(getReplayPerformanceForDebug).toHaveBeenCalled()
 
     lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
+      reason: PageExitReason.PAGE_TERMINATED
+    })
+    expect(stopRecording).not.toHaveBeenCalled()
+    expect(recorderApi.isRecording()).toBeTrue()
+    expect(recordingStates).toEqual([true])
+
+    lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
       reason: PageExitReason.UNLOADING
     })
     expect(stopRecording).toHaveBeenCalledWith(PageExitReason.UNLOADING)
@@ -348,7 +355,7 @@ describe('recorderApi', () => {
     expect(recorderApi.isRecording()).toBeFalse()
   })
 
-  it('should not enter started state when recording stopped during initialization', () => {
+  it('should retry on the next view when recording stops during initialization', () => {
     const worker = new FakeWorker()
     const stop = jasmine.createSpy('stop')
     const takeSubsequentFullSnapshot = jasmine.createSpy(
@@ -357,18 +364,21 @@ describe('recorderApi', () => {
     const startRecordingImpl = jasmine
       .createSpy('startRecordingImpl')
       .and.callFake(function () {
-        arguments[6]()
+        if (startRecordingImpl.calls.count() === 1) {
+          arguments[6]('initial_full_snapshot_failure')
+        }
         return {
           stop,
-          isStopped: () => true,
+          isStopped: () => startRecordingImpl.calls.count() === 1,
           takeSubsequentFullSnapshot
         }
       })
     const recorderApi = makeRecorderApi(startRecordingImpl, () => worker)
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       { workerUrl: '/worker.js' },
       {
         findTrackedSession: () => ({
@@ -387,11 +397,129 @@ describe('recorderApi', () => {
     expect(startRecordingImpl).toHaveBeenCalledTimes(1)
     expect(recorderApi.isRecording()).toBeFalse()
     expect(stop).toHaveBeenCalledTimes(1)
+
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+
+    expect(startRecordingImpl).toHaveBeenCalledTimes(2)
+    expect(recorderApi.isRecording()).toBeTrue()
     recorderApi.takeSubsequentFullSnapshot()
-    expect(takeSubsequentFullSnapshot).not.toHaveBeenCalled()
+    expect(takeSubsequentFullSnapshot).toHaveBeenCalledTimes(1)
   })
 
-  it('should clear stopped recording state immediately and ignore a stale stop callback', async () => {
+  describe('initial snapshot timeout retries', () => {
+    let recorder, lifeCycle, startRecording, visibility, originalVisibilityState
+
+    function timeOut() {
+      const onStopped = startRecording.calls.mostRecent().args[6]
+      onStopped('initial_full_snapshot_serialization_timeout')
+    }
+    function setVisibility(value) {
+      visibility = value
+      document.dispatchEvent(new Event('visibilitychange'))
+    }
+
+    beforeEach(() => {
+      jasmine.clock().install()
+      visibility = 'visible'
+      originalVisibilityState = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => visibility
+      })
+      const worker = new FakeWorker()
+      lifeCycle = new LifeCycle()
+      startRecording = jasmine
+        .createSpy('startRecording')
+        .and.returnValue({ stop() {} })
+      recorder = makeRecorderApi(startRecording, () => worker)
+      recorder.start()
+      recorder.onRumStart(
+        lifeCycle,
+        { workerUrl: '/worker.js' },
+        { findTrackedSession: () => ({ sessionReplayAllowed: true }) },
+        {}
+      )
+      worker.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'initialized', version: '1.0.0' }
+        })
+      )
+    })
+
+    afterEach(() => {
+      recorder.stop()
+      jasmine.clock().uninstall()
+      if (originalVisibilityState) {
+        Object.defineProperty(document, 'visibilityState', originalVisibilityState)
+      } else {
+        delete document.visibilityState
+      }
+    })
+
+    it('retries once per view and respects an explicit stop', () => {
+      timeOut()
+      expect(recorder.isRecording()).toBeFalse()
+      jasmine.clock().tick(1000)
+      expect(recorder.isRecording()).toBeTrue()
+      timeOut()
+      jasmine.clock().tick(2000)
+      expect(startRecording).toHaveBeenCalledTimes(2)
+
+      lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+      timeOut()
+      lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+      jasmine.clock().tick(1000)
+      expect(startRecording).toHaveBeenCalledTimes(4)
+      timeOut()
+      recorder.stop()
+      jasmine.clock().tick(1000)
+      expect(startRecording).toHaveBeenCalledTimes(4)
+      expect(recorder.isRecording()).toBeFalse()
+    })
+
+    it('keeps the retry while hidden and starts only once on return', () => {
+      timeOut()
+      jasmine.clock().tick(500)
+      setVisibility('hidden')
+      jasmine.clock().tick(65000)
+      expect(startRecording).toHaveBeenCalledTimes(1)
+      setVisibility('visible')
+      expect(recorder.isRecording()).toBeTrue()
+      timeOut()
+      setVisibility('hidden')
+      setVisibility('visible')
+      jasmine.clock().tick(1000)
+      expect(startRecording).toHaveBeenCalledTimes(2)
+    })
+
+    it('invalidates a hidden retry on view change, session expiry and explicit stop', () => {
+      setVisibility('hidden')
+      timeOut()
+      jasmine.clock().tick(1000)
+      lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+      setVisibility('visible')
+      expect(startRecording).toHaveBeenCalledTimes(2)
+
+      setVisibility('hidden')
+      timeOut()
+      jasmine.clock().tick(1000)
+      lifeCycle.notify(LifeCycleEventType.SESSION_EXPIRED)
+      setVisibility('visible')
+      expect(startRecording).toHaveBeenCalledTimes(2)
+      lifeCycle.notify(LifeCycleEventType.SESSION_RENEWED)
+      expect(startRecording).toHaveBeenCalledTimes(3)
+
+      setVisibility('hidden')
+      timeOut()
+      jasmine.clock().tick(1000)
+      recorder.stop()
+      setVisibility('visible')
+      expect(startRecording).toHaveBeenCalledTimes(3)
+      expect(recorder.isRecording()).toBeFalse()
+    })
+  })
+
+  it('should retry an internal stop on the next view and ignore a stale stop callback', async () => {
     const worker = new FakeWorker()
     const stoppedCallbacks = []
     const getReplayPerformanceForDebug = jasmine.createSpy(
@@ -410,10 +538,11 @@ describe('recorderApi', () => {
         }
       })
     const recorderApi = makeRecorderApi(startRecordingImpl, () => worker)
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       { workerUrl: '/worker.js' },
       {
         findTrackedSession: () => ({
@@ -442,7 +571,10 @@ describe('recorderApi', () => {
       reason: 'not_recording'
     })
 
-    recorderApi.start()
+    expect(startRecordingImpl).toHaveBeenCalledTimes(1)
+
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+
     expect(startRecordingImpl).toHaveBeenCalledTimes(2)
     expect(recorderApi.isRecording()).toBeTrue()
 
@@ -450,7 +582,7 @@ describe('recorderApi', () => {
     expect(recorderApi.isRecording()).toBeTrue()
   })
 
-  it('should restart after runtime replay reset exhaustion without requiring an explicit stop', () => {
+  it('should restart after runtime replay reset exhaustion on the next view', () => {
     const worker = new FakeWorker()
     const recordingStates = []
     const startRecordingImpl = jasmine
@@ -467,10 +599,11 @@ describe('recorderApi', () => {
         }
       })
     const recorderApi = makeRecorderApi(startRecordingImpl, () => worker)
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       { workerUrl: '/worker.js' },
       {
         findTrackedSession: () => ({
@@ -488,9 +621,9 @@ describe('recorderApi', () => {
     expect(recorderApi.isRecording()).toBeTrue()
 
     // startRecording also marks itself stopped after repeated baseline reset
-    // failures. The next public start must reconcile that state first.
+    // failures. The next View must reconcile that state first.
     recordingStates[0].stopped = true
-    recorderApi.start()
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
 
     expect(startRecordingImpl).toHaveBeenCalledTimes(2)
     expect(recordingStates.length).toBe(2)
@@ -598,6 +731,82 @@ describe('recorderApi', () => {
     expect(startRecordingImpl).toHaveBeenCalledTimes(1)
   })
 
+  it('should not force the session again when retrying an internal failure', () => {
+    const worker = new FakeWorker()
+    const stoppedCallbacks = []
+    const startRecordingImpl = jasmine
+      .createSpy('startRecordingImpl')
+      .and.callFake(function () {
+        stoppedCallbacks.push(arguments[6])
+        return {
+          stop: jasmine.createSpy('stop'),
+          takeSubsequentFullSnapshot: jasmine.createSpy(
+            'takeSubsequentFullSnapshot'
+          )
+        }
+      })
+    const setForcedSession = jasmine.createSpy('setForcedSession')
+    const recorderApi = makeRecorderApi(startRecordingImpl, () => worker)
+    const lifeCycle = new LifeCycle()
+
+    recorderApi.start({ force: true })
+    recorderApi.onRumStart(
+      lifeCycle,
+      { workerUrl: '/worker.js' },
+      {
+        setForcedSession,
+        findTrackedSession: () => ({
+          sessionReplayAllowed: true
+        })
+      },
+      {},
+      undefined
+    )
+    worker.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'initialized', version: '1.0.0' }
+      })
+    )
+
+    stoppedCallbacks[0]('full_snapshot_failure')
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+
+    expect(startRecordingImpl).toHaveBeenCalledTimes(2)
+    expect(setForcedSession).toHaveBeenCalledTimes(1)
+    expect(recorderApi.isRecording()).toBeTrue()
+  })
+
+  it('should not retry a session-ineligible intent on each view', () => {
+    const createDeflateWorkerImpl = jasmine.createSpy(
+      'createDeflateWorkerImpl'
+    )
+    const startRecordingImpl = jasmine.createSpy('startRecordingImpl')
+    const recorderApi = makeRecorderApi(
+      startRecordingImpl,
+      createDeflateWorkerImpl
+    )
+    const lifeCycle = new LifeCycle()
+
+    recorderApi.start()
+    recorderApi.onRumStart(
+      lifeCycle,
+      {},
+      {
+        findTrackedSession: () => ({
+          sessionReplayAllowed: false
+        })
+      },
+      {},
+      undefined
+    )
+
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+
+    expect(createDeflateWorkerImpl).not.toHaveBeenCalled()
+    expect(startRecordingImpl).not.toHaveBeenCalled()
+  })
+
   it('should start an intent-to-record when the current session becomes forced', () => {
     const worker = new FakeWorker()
     const startRecordingImpl = jasmine
@@ -640,7 +849,7 @@ describe('recorderApi', () => {
     expect(startRecordingImpl).toHaveBeenCalledTimes(1)
   })
 
-  it('should stop recording and recreate the worker after a terminal encoder error', () => {
+  it('should retry with a new worker on the next view after a terminal encoder error', () => {
     const worker = new FakeWorker()
     const removeEventListenerSpy = spyOn(
       EventTarget.prototype,
@@ -697,7 +906,7 @@ describe('recorderApi', () => {
     expect(worker.terminate).toHaveBeenCalledTimes(1)
     expect(removeEventListenerSpy).toHaveBeenCalledTimes(4)
 
-    recorderApi.start()
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
 
     expect(createDeflateWorkerImpl).toHaveBeenCalledTimes(2)
     expect(startRecordingImpl).toHaveBeenCalledTimes(2)
@@ -711,7 +920,7 @@ describe('recorderApi', () => {
     expect(recorderApi.isRecording()).toBeTrue()
   })
 
-  it('should recover when the recording implementation throws while starting', () => {
+  it('should retry on session renewal when the recording implementation throws while starting', () => {
     const worker = new FakeWorker()
     const startupError = new Error('recording startup failed')
     const startRecordingImpl = jasmine
@@ -728,6 +937,7 @@ describe('recorderApi', () => {
         }
       })
     const recorderApi = makeRecorderApi(startRecordingImpl, () => worker)
+    const lifeCycle = new LifeCycle()
     const sessionManager = {
       findTrackedSession: () => ({
         sessionReplayAllowed: true
@@ -736,7 +946,7 @@ describe('recorderApi', () => {
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       { workerUrl: '/worker.js' },
       sessionManager,
       {},
@@ -751,13 +961,13 @@ describe('recorderApi', () => {
         data: { type: 'initialized', version: '1.0.0' }
       })
     )
-    recorderApi.start()
+    lifeCycle.notify(LifeCycleEventType.SESSION_RENEWED)
 
     expect(startRecordingImpl).toHaveBeenCalledTimes(2)
     expect(recorderApi.isRecording()).toBeTrue()
   })
 
-  it('should retry with a new owned worker after an initialization error', () => {
+  it('should retry with a new owned worker on the next view after an initialization error', () => {
     // Model an event source that already snapshotted both listeners before the
     // controller failure callback removes the encoder listener.
     const firstWorker = new SnapshotDispatchWorker()
@@ -783,10 +993,11 @@ describe('recorderApi', () => {
         sessionReplayAllowed: true
       })
     }
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       { workerUrl: '/worker.js' },
       sessionManager,
       {},
@@ -798,7 +1009,7 @@ describe('recorderApi', () => {
     expect(firstWorker.terminate).toHaveBeenCalledTimes(1)
     expect(recorderApi.isRecording()).toBeFalse()
 
-    recorderApi.start()
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
 
     expect(createDeflateWorkerImpl).toHaveBeenCalledTimes(2)
     expect(startRecordingImpl).toHaveBeenCalledTimes(2)
@@ -810,7 +1021,7 @@ describe('recorderApi', () => {
     expect(recorderApi.isRecording()).toBeTrue()
   })
 
-  it('should not revive recording when the encoder fails while starting', () => {
+  it('should retry at most once per view when the encoder fails while starting', () => {
     const worker = new FakeWorker()
     const terminalError = new Error('worker post failed')
     worker.postMessage.and.callFake(function (message) {
@@ -840,10 +1051,11 @@ describe('recorderApi', () => {
         }
       })
     const recorderApi = makeRecorderApi(startRecordingImpl, () => worker)
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       { workerUrl: '/worker.js' },
       {
         findTrackedSession: () => ({
@@ -855,8 +1067,15 @@ describe('recorderApi', () => {
     )
 
     expect(stopRecording).toHaveBeenCalledTimes(1)
+    expect(startRecordingImpl).toHaveBeenCalledTimes(1)
     expect(recorderApi.isRecording()).toBeFalse()
     expect(getDeflateWorkerStatus()).toBe(DeflateWorkerStatus.Nil)
+
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+
+    expect(stopRecording).toHaveBeenCalledTimes(2)
+    expect(startRecordingImpl).toHaveBeenCalledTimes(2)
+    expect(recorderApi.isRecording()).toBeFalse()
   })
 
   it('should remain stopped when the final encoder write fails synchronously', () => {
@@ -915,6 +1134,11 @@ describe('recorderApi', () => {
     expect(stopRecording).toHaveBeenCalledOnceWith(PageExitReason.UNLOADING)
     expect(recorderApi.isRecording()).toBeFalse()
     expect(getDeflateWorkerStatus()).toBe(DeflateWorkerStatus.Nil)
+
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+    lifeCycle.notify(LifeCycleEventType.SESSION_RENEWED)
+
+    expect(startRecordingImpl).toHaveBeenCalledTimes(1)
   })
 
   it('should fall back to an owned replay worker after a shared stream failure', () => {
@@ -952,10 +1176,11 @@ describe('recorderApi', () => {
         sessionReplayAllowed: true
       })
     }
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       {},
       sessionManager,
       {},
@@ -977,7 +1202,7 @@ describe('recorderApi', () => {
     expect(sharedWorker.terminate).not.toHaveBeenCalled()
     expect(getDeflateWorkerStatus()).toBe(DeflateWorkerStatus.Initialized)
 
-    recorderApi.start()
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
 
     expect(createDeflateWorkerImpl).toHaveBeenCalledTimes(1)
     expect(startRecordingImpl).toHaveBeenCalledTimes(2)
@@ -1008,19 +1233,23 @@ describe('recorderApi', () => {
       'createDeflateWorkerImpl'
     )
     const stopRecording = jasmine.createSpy('stopRecording')
-    const recorderApi = makeRecorderApi(
-      jasmine.createSpy('startRecordingImpl').and.returnValue({
+    const startRecordingImpl = jasmine
+      .createSpy('startRecordingImpl')
+      .and.returnValue({
         stop: stopRecording,
         takeSubsequentFullSnapshot: jasmine.createSpy(
           'takeSubsequentFullSnapshot'
         )
-      }),
+      })
+    const recorderApi = makeRecorderApi(
+      startRecordingImpl,
       createDeflateWorkerImpl
     )
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       {},
       {
         findTrackedSession: () => ({
@@ -1033,8 +1262,11 @@ describe('recorderApi', () => {
     expect(recorderApi.isRecording()).toBeTrue()
 
     recorderApi.stop()
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+    lifeCycle.notify(LifeCycleEventType.SESSION_RENEWED)
 
     expect(stopRecording).toHaveBeenCalledTimes(1)
+    expect(startRecordingImpl).toHaveBeenCalledTimes(1)
     expect(sharedWorker.terminate).not.toHaveBeenCalled()
     expect(createDeflateWorkerImpl).not.toHaveBeenCalled()
     expect(recorderApi.isRecording()).toBeFalse()
@@ -1088,7 +1320,7 @@ describe('recorderApi', () => {
     expect(recorderApi.isRecording()).toBeTrue()
   })
 
-  it('should terminate an owned replay worker when initialization times out', () => {
+  it('should retry with a new owned worker on the next view after initialization times out', () => {
     jasmine.clock().install()
     try {
       const replayWorker = new FakeWorker()
@@ -1113,10 +1345,11 @@ describe('recorderApi', () => {
           sessionReplayAllowed: true
         })
       }
+      const lifeCycle = new LifeCycle()
 
       recorderApi.start()
       recorderApi.onRumStart(
-        new LifeCycle(),
+        lifeCycle,
         {},
         sessionManager,
         {},
@@ -1130,12 +1363,17 @@ describe('recorderApi', () => {
       expect(getDeflateWorkerStatus()).toBe(DeflateWorkerStatus.Nil)
       expect(createDeflateWorkerImpl).toHaveBeenCalledTimes(1)
       expect(recorderApi.isRecording()).toBeFalse()
+
+      lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+
+      expect(createDeflateWorkerImpl).toHaveBeenCalledTimes(2)
+      expect(startRecordingImpl).toHaveBeenCalledTimes(2)
     } finally {
       jasmine.clock().uninstall()
     }
   })
 
-  it('should reset owned worker state after a synchronous creation failure', () => {
+  it('should retry an owned worker creation failure at most once per view', () => {
     const createDeflateWorkerImpl = jasmine
       .createSpy('createDeflateWorkerImpl')
       .and.throwError('worker creation failed')
@@ -1144,10 +1382,11 @@ describe('recorderApi', () => {
       startRecordingImpl,
       createDeflateWorkerImpl
     )
+    const lifeCycle = new LifeCycle()
 
     recorderApi.start()
     recorderApi.onRumStart(
-      new LifeCycle(),
+      lifeCycle,
       {},
       {
         findTrackedSession: () => ({
@@ -1162,9 +1401,14 @@ describe('recorderApi', () => {
     expect(startRecordingImpl).not.toHaveBeenCalled()
     expect(recorderApi.isRecording()).toBeFalse()
 
-    recorderApi.start()
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
 
     expect(createDeflateWorkerImpl).toHaveBeenCalledTimes(2)
+    expect(startRecordingImpl).not.toHaveBeenCalled()
+
+    lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+
+    expect(createDeflateWorkerImpl).toHaveBeenCalledTimes(3)
     expect(startRecordingImpl).not.toHaveBeenCalled()
   })
 

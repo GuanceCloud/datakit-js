@@ -5,7 +5,7 @@ import {
   isSafari
 } from '@cloudcare/browser-core'
 import { CENSORED_STRING_MARK } from '../../../constants'
-import { shouldMaskNode } from './privacy'
+import { getNodePrivacyLevel, shouldMaskNode } from './privacy'
 
 var serializedNodeIds = new WeakMap()
 export var MAX_SERIALIZED_CANVAS_REGISTRY_SIZE = 2048
@@ -284,47 +284,24 @@ function getSerializedCanvasNodesWithinScanLimit(maxScanCount) {
   return connectedSerializedCanvasNodes
 }
 
+export function isFormValueElement(tagName) {
+  return /^(input|textarea|select|option)$/.test(tagName)
+}
+
 /**
  * Get the element "value" to be serialized as an attribute or an input update record. It respects
  * the input privacy mode of the element.
  * PERFROMANCE OPTIMIZATION: Assumes that privacy level `HIDDEN` is never encountered because of earlier checks.
  */
 export function getElementInputValue(configuration, element, nodePrivacyLevel) {
-  /*
-   BROWSER SPEC NOTE: <input>, <select>
-   For some <input> elements, the `value` is an exceptional property/attribute that has the
-   value synced between el.value and el.getAttribute()
-   input[type=button,checkbox,hidden,image,radio,reset,submit]
-   */
-  var tagName = element.tagName
+  if (!isFormValueElement(element.localName)) return
   var value = element.value
-  if (shouldMaskNode(configuration, element, nodePrivacyLevel)) {
-    var type = element.type
-    if (
-      tagName === 'INPUT' &&
-      (type === 'button' ||
-        type === 'submit' ||
-        type === 'reset' ||
-        type === 'range')
-    ) {
-      // Overrule `MASK` privacy level for button-like element values, as they are used during replay
-      // to display their label. They can still be hidden via the "hidden" privacy attribute or class name.
-      return value
-    } else if (!value || tagName === 'OPTION') {
-      // <Option> value provides no benefit
-      return
-    }
-    return CENSORED_STRING_MARK
-  }
-
-  if (tagName === 'OPTION' || tagName === 'SELECT') {
-    return element.value
-  }
-
-  if (tagName !== 'INPUT' && tagName !== 'TEXTAREA') {
+  var option = element.localName === 'select' && element.options[element.selectedIndex]
+  if (shouldMaskNode(configuration, element, nodePrivacyLevel) ||
+      (option && shouldMaskNode(configuration, option, getNodePrivacyLevel(option, nodePrivacyLevel)))) {
+    if (value && element.localName !== 'option') return CENSORED_STRING_MARK
     return
   }
-
   return value
 }
 function extractOrigin(url) {
@@ -396,7 +373,7 @@ export function switchToAbsoluteUrl(cssText, cssHref) {
     }
   )
 }
-export function getCssRulesString(cssStyleSheet) {
+export function getCssRulesString(cssStyleSheet, maxCharacterCount) {
   if (!cssStyleSheet) {
     return null
   }
@@ -407,13 +384,9 @@ export function getCssRulesString(cssStyleSheet) {
   var serializationState = {
     parts: [],
     visitedStyleSheets: new Set(),
-    ruleCount: 0,
     characterCount: 0,
     characterLimit:
-      STYLESHEET_SERIALIZATION_MAX_CHARACTER_COUNT - 64,
-    deadline:
-      getSerializationTime() + STYLESHEET_SERIALIZATION_MAX_DURATION_MS,
-    exceeded: false
+      typeof maxCharacterCount === 'number' ? maxCharacterCount : Infinity
   }
   var completed = appendStyleSheetRules(
     cssStyleSheet,
@@ -421,9 +394,9 @@ export function getCssRulesString(cssStyleSheet) {
     cssStyleSheet.href,
     rootRules
   )
-  // `_cssText` replaces the stylesheet in the player, so a rule prefix cannot
-  // safely represent the source sheet. Let linked stylesheets fall back to
-  // their href and inline styles fall back to their bounded text child.
+  // `_cssText` replaces the stylesheet in the player, so never publish a
+  // prefix. The caller may bound allocations by the entire snapshot capacity;
+  // CSS has no separate rule-count, character-count, or elapsed-time cutoff.
   if (!completed) {
     return null
   }
@@ -432,7 +405,7 @@ export function getCssRulesString(cssStyleSheet) {
   )
   if (
     styleSheetCssText.length >
-    STYLESHEET_SERIALIZATION_MAX_CHARACTER_COUNT
+    serializationState.characterLimit
   ) {
     return null
   }
@@ -450,9 +423,6 @@ function appendStyleSheetRules(
     serializationState.visitedStyleSheets.has(cssStyleSheet)
   ) {
     return true
-  }
-  if (!hasStyleSheetSerializationBudget(serializationState)) {
-    return false
   }
   serializationState.visitedStyleSheets.add(cssStyleSheet)
   var styleSheetHref = cssStyleSheet.href || inheritedHref
@@ -530,10 +500,8 @@ function appendStyleSheetRuleText(
     return true
   }
   if (
-    !hasStyleSheetSerializationBudget(
-      serializationState,
-      rawRuleText.length
-    )
+    serializationState.characterCount + rawRuleText.length >
+    serializationState.characterLimit
   ) {
     return false
   }
@@ -543,16 +511,11 @@ function appendStyleSheetRuleText(
       : rawRuleText
   ruleText = switchToAbsoluteUrl(ruleText, styleSheetHref)
   if (
-    ruleText.length !== rawRuleText.length &&
-    !hasStyleSheetSerializationBudget(
-      serializationState,
-      ruleText.length - rawRuleText.length,
-      false
-    )
+    serializationState.characterCount + ruleText.length >
+    serializationState.characterLimit
   ) {
     return false
   }
-  serializationState.ruleCount += 1
   serializationState.characterCount += ruleText.length
   serializationState.parts.push(ruleText)
   return true

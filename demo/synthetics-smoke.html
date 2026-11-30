@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>RUM 浏览器拨测关联验收</title>
+<style>body { font: 15px/1.6 system-ui; max-width: 960px; margin: 40px auto; } pre { white-space: pre-wrap; } button { padding: 8px 16px; }</style>
+<h1>RUM 浏览器拨测关联验收</h1>
+<p>URL 参数：bundle=rum 或 rum-slim；case=globals、cookies、legacy-cookies、mixed、empty、invalid、task、result、legacy、late、normal；privacy=allow、mask、mask-user-input；compress=1；json=0。</p>
+<p>默认发送到本地 demo intake。真实站点验收可调用 <code>runSyntheticsSmoke({ applicationId, site, clientToken })</code>，凭据不会写入结果。</p>
+<button id="run">运行当前场景</button>
+<p id="status">尚未运行</p>
+<pre id="result">等待开始</pre>
+<script src="synthetics-smoke.js"></script>
+</html>

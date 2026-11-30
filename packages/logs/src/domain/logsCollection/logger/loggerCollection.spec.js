@@ -1,4 +1,4 @@
-import { LifeCycle, LifeCycleEventType } from '@cloudcare/browser-core'
+import { LifeCycle, LifeCycleEventType, originalConsoleMethods } from '@cloudcare/browser-core'
 import { HandlerType, StatusType } from '../../logger'
 import {
   isAuthorized,
@@ -118,4 +118,35 @@ describe('logs/loggerCollection', () => {
     )
     expect(rawLogCollected.calls.mostRecent().args[0].domainContext).toBeUndefined()
   })
+
+  for (const http of [false, true]) {
+    it('displays authorized console logs' + (http ? ' and delivers HTTP events' : ''), () => {
+      const lifeCycle = new LifeCycle()
+      const collected = jasmine.createSpy('collected')
+      lifeCycle.subscribe(LifeCycleEventType.RAW_LOG_COLLECTED, collected)
+      const logger = createLogger({ getHandler: () => http ? ['console', 'http'] : 'console' })
+      const consoleError = spyOn(originalConsoleMethods, 'error')
+      startLoggerCollection(lifeCycle).handleLog({ status: StatusType.critical, message: 'checkout' }, logger)
+      expect(consoleError).toHaveBeenCalledOnceWith('checkout', logger.getContext())
+      expect(collected.calls.count()).toBe(http ? 1 : 0)
+    })
+  }
+
+  it('falls back to log and still delivers the HTTP event if the host console throws', () => {
+    const lifeCycle = new LifeCycle()
+    const collected = jasmine.createSpy('collected')
+    lifeCycle.subscribe(LifeCycleEventType.RAW_LOG_COLLECTED, collected)
+    const fallback = spyOn(originalConsoleMethods, 'log').and.throwError('console unavailable')
+    const errorMethod = originalConsoleMethods.error
+    originalConsoleMethods.error = undefined
+    try {
+      startLoggerCollection(lifeCycle).handleLog({ status: StatusType.error, message: 'checkout' },
+        createLogger({ getHandler: () => ['console', 'http'] }))
+      expect(fallback).toHaveBeenCalled()
+      expect(collected).toHaveBeenCalledTimes(1)
+    } finally {
+      originalConsoleMethods.error = errorMethod
+    }
+  })
+
 })

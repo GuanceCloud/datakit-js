@@ -66,6 +66,35 @@ describe('createValueHistory', () => {
     expect(valueHistory.findAll()).toEqual([])
   })
 
+  it('cleans each live history on the shared timer after the first history stops', () => {
+    valueHistory.stop()
+    jasmine.clock().install()
+    let first, second
+    try {
+      let now = 0
+      spyOn(performance, 'now').and.callFake(() => now)
+      first = createValueHistory({ expireDelay: ONE_MINUTE })
+      second = createValueHistory({ expireDelay: 2 * ONE_MINUTE })
+      first.add('first', 0).close(1)
+      second.add('second', 0).close(1)
+      second.add('active', 2)
+
+      now = 2 * ONE_MINUTE
+      jasmine.clock().tick(now)
+      expect(first.find(1)).toBeUndefined()
+      expect(second.find(1)).toBe('second')
+      first.stop()
+      now += ONE_MINUTE
+      jasmine.clock().tick(ONE_MINUTE)
+      expect(second.find(1)).toBeUndefined()
+      expect(second.find()).toBe('active')
+    } finally {
+      first?.stop()
+      second?.stop()
+      jasmine.clock().uninstall()
+    }
+  })
+
   it('should clear expired entries automatically', () => {
     valueHistory.stop()
     jasmine.clock().install()

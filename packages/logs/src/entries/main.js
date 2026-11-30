@@ -1,7 +1,4 @@
-import { defineGlobal, getGlobalObject } from '@cloudcare/browser-core'
-import { makeLogsPublicApi } from '../boot/logsPublicApi'
+import { makeLogsEntry } from '../boot/logsEntryFactory'
 import { startLogs } from '../boot/startLogs'
 
-export const datafluxLogs = makeLogsPublicApi(startLogs)
-
-defineGlobal(getGlobalObject(), 'DATAFLUX_LOGS', datafluxLogs)
+export const datafluxLogs = makeLogsEntry(startLogs)

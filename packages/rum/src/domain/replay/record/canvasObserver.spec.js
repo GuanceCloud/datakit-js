@@ -2024,4 +2024,26 @@ describe('replay/record/canvasObserver', () => {
     })
     expect(emit).not.toHaveBeenCalled()
   })
+  it('rejects masked canvases before encoding and hidden canvases before emission', async () => {
+    let finish
+    const encode = jasmine.createSpy().and.callFake(() => new Promise(resolve => { finish = resolve }))
+    const observer = createCanvasObserver({
+      configuration: { replayCanvasEnabled: true, replayCanvasMode: 'manual', shouldRecordCanvas: () => true },
+      encodeBridge: { encode, stop() {} }, emit
+    })
+    try {
+      canvas.setAttribute('data-gc-privacy', 'mask')
+      expect((await observer.snapshot(canvas)).ok).toBeFalse()
+      expect(encode).not.toHaveBeenCalled()
+      canvas.removeAttribute('data-gc-privacy')
+      const pending = observer.snapshot(canvas)
+      canvas.classList.add('gc-privacy-hidden')
+      finish({ dataUrl: 'data:image/webp;base64,QUJD', width: 20, height: 10 })
+      expect((await pending).ok).toBeFalse()
+      expect(emit).not.toHaveBeenCalled()
+    } finally {
+      observer.stop()
+    }
+  })
+
 })

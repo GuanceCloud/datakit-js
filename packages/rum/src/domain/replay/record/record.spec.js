@@ -7,7 +7,7 @@ import {
   SESSION_REPLAY_TIME_ANCHOR_INTERVAL,
   SESSION_REPLAY_TIME_ANCHOR_RECORD_TYPE,
   SESSION_REPLAY_TIME_ANCHOR_TAG,
-  record
+  record as startRecorder
 } from './record'
 import {
   createMutationAddPublicationToken,
@@ -32,16 +32,26 @@ import {
 
 describe('replay/record/record', () => {
   let container
+  let recorders
+
+  function record(options) {
+    const recorder = startRecorder(options)
+    recorders.push(recorder)
+    return recorder
+  }
 
   beforeEach(() => {
-    // Full snapshots keep a 1 MiB per-slice watermark and a bounded total
-    // budget. Keep this suite independent from fixtures leaked by other specs.
+    recorders = []
+    // Full snapshots yield at byte watermarks. Keep this suite independent
+    // from DOM fixtures leaked by other specs.
     document.body.textContent = ''
     container = document.createElement('div')
     document.body.appendChild(container)
   })
 
   afterEach(() => {
+    // Restore nested DOM hooks in reverse order, including after a failed assertion.
+    recorders.reverse().forEach(recorder => recorder.stop())
     if (container) {
       container.remove()
     }
@@ -124,6 +134,24 @@ describe('replay/record/record', () => {
     )
   })
 
+  it('reads the current View URL for both initial and subsequent Replay metadata', () => {
+    const hrefs = []
+    let currentUrl = 'https://example.com/app#/orders?tab=inbox'
+    const recorder = record({
+      emit(event) {
+        if (event.type === RecordType.Meta) {
+          hrefs.push(event.data.href)
+        }
+      },
+      $rGetDocumentUrl: () => currentUrl,
+      configuration: { defaultPrivacyLevel: NodePrivacyLevel.MASK },
+      lifeCycle: createLifeCycle()
+    })
+    currentUrl = 'https://example.com/app#/orders?tab=sent'
+    recorder.takeSubsequentFullSnapshot(1234)
+    expect(hrefs).toEqual(['https://example.com/app#/orders?tab=inbox', currentUrl])
+  })
+
   it('should emit initial snapshots, input updates and subsequent full snapshots', () => {
     const input = document.createElement('input')
     input.value = 'initial'
@@ -163,6 +191,193 @@ describe('replay/record/record', () => {
           event.type === RecordType.FullSnapshot)
     )
     expect(subsequentSnapshotEvents.length).toBe(3)
+  })
+
+  ;[false, true].forEach((subsequent) => {
+    it(`should retry the ${subsequent ? 'subsequent' : 'initial'} baseline viewport before later input`, () => {
+      jasmine.clock().install()
+      spyOn(performance, 'now').and.returnValue(0)
+      const input = document.createElement('input')
+      container.appendChild(input)
+      let blockViewport = !subsequent
+      let backpressured = false
+      const accepted = []
+      const rejected = []
+      let recorder
+      try {
+        recorder = record({
+          configuration: { defaultPrivacyLevel: NodePrivacyLevel.ALLOW },
+          lifeCycle: createLifeCycle(),
+          $rWasLastEmitBackpressured: () => backpressured,
+          emit(event) {
+            backpressured =
+              blockViewport && event.type === RecordType.VisualViewport
+            if (backpressured) {
+              rejected.push(event)
+              return false
+            }
+            accepted.push(event)
+            return true
+          }
+        })
+        if (subsequent) {
+          blockViewport = true
+          recorder.takeSubsequentFullSnapshot(1234)
+        }
+        jasmine.clock().tick(5)
+        const snapshots = accepted.filter(
+          (event) => event.type === RecordType.FullSnapshot
+        )
+        expect(snapshots.length).toBe(subsequent ? 2 : 1)
+        expect(rejected.length).toBeGreaterThan(0)
+        const viewport = rejected[0]
+        expect(viewport.timestamp).toBe(
+          snapshots[snapshots.length - 1].timestamp
+        )
+
+        input.value = 'after-baseline'
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        const isInput = (event) =>
+          event.type === RecordType.IncrementalSnapshot &&
+          event.data.source === IncrementalSource.Input
+        expect(accepted.some(isInput)).toBeFalse()
+        blockViewport = false
+        jasmine.clock().tick(1000)
+        expect(accepted.filter((event) => event === viewport).length).toBe(1)
+        expect(accepted.findIndex(isInput)).toBeGreaterThan(
+          accepted.indexOf(viewport)
+        )
+      } finally {
+        if (recorder) {
+          recorder.stop()
+        }
+        jasmine.clock().uninstall()
+      }
+    })
+  })
+
+  it('should publish complete large CSS in initial and subsequent snapshots with CSSOM updates', () => {
+    jasmine.clock().install()
+    spyOn(performance, 'now').and.returnValue(0)
+    const style = document.createElement('style')
+    style.id = 'large-css-regression'
+    style.textContent = '.large-css-probe { --payload: ' + 'x'.repeat(799000) + '; color: red; }'
+    container.appendChild(style)
+    const initialCss = style.sheet.cssRules[0].cssText
+    const emittedRecords = []
+    const failures = jasmine.createSpy('onFullSnapshotFailure')
+    let recorder
+    function findStyle(node) {
+      if (node.attributes && node.attributes.id === style.id) return node
+      return (node.childNodes || []).map(findStyle).find(Boolean)
+    }
+    try {
+      recorder = record({
+        emit: (event) => { emittedRecords.push(event); return true },
+        configuration: { defaultPrivacyLevel: NodePrivacyLevel.ALLOW },
+        lifeCycle: createLifeCycle(),
+        onFullSnapshotFailure: failures
+      })
+      jasmine.clock().tick(10)
+      const initial = emittedRecords.find((event) => event.type === RecordType.FullSnapshot)
+      expect(initial).toBeDefined()
+      expect(findStyle(initial.data.node).attributes._cssText).toBe(initialCss)
+
+      style.sheet.insertRule('.large-css-probe { color: blue; }', 1)
+      const updatedCss = Array.from(style.sheet.cssRules, (rule) => rule.cssText).join('')
+      recorder.takeSubsequentFullSnapshot(1234)
+      jasmine.clock().tick(10)
+      const subsequent = emittedRecords.find((event) => event.type === RecordType.FullSnapshot && event.timestamp === 1234)
+      expect(subsequent).toBeDefined()
+      expect(findStyle(subsequent.data.node).attributes._cssText).toBe(updatedCss)
+      expect(emittedRecords.some((event) => event.type === RecordType.IncrementalSnapshot && event.data.source === IncrementalSource.StyleSheetRule)).toBeTrue()
+      expect(failures).not.toHaveBeenCalled()
+    } finally {
+      if (recorder) recorder.stop()
+      jasmine.clock().uninstall()
+    }
+  })
+
+  ;[NodePrivacyLevel.ALLOW, NodePrivacyLevel.MASK, NodePrivacyLevel.MASK_USER_INPUT].forEach((privacy) => {
+    it(`should retain all CSS and keep recording above 4 MiB in ${privacy}`, () => {
+      jasmine.clock().install()
+      spyOn(performance, 'now').and.returnValue(0)
+      const styles = []
+      for (let index = 0; index < 3; index += 1) {
+        const style = document.createElement('style')
+        style.id = 'oversized-css-' + index
+        style.textContent = '.probe-' + index + ' { --payload: ' + 'x'.repeat(1500000) + '; }'
+        container.appendChild(style)
+        styles.push(style)
+      }
+      const input = document.createElement('input')
+      container.appendChild(input)
+      const records = []
+      const failures = jasmine.createSpy('failure')
+      let recorder
+      const find = (node, id) => node.attributes && node.attributes.id === id
+        ? node : (node.childNodes || []).map((child) => find(child, id)).find(Boolean)
+      try {
+        recorder = record({
+          emit: (event) => { records.push(event); return true },
+          configuration: { defaultPrivacyLevel: privacy },
+          lifeCycle: createLifeCycle(),
+          onFullSnapshotFailure: failures
+        })
+        jasmine.clock().tick(100)
+        const first = records.find((event) => event.type === RecordType.FullSnapshot)
+        expect(first).toBeDefined()
+        styles.forEach((style) => expect(find(first.data.node, style.id).attributes._cssText).toBe(style.sheet.cssRules[0].cssText))
+        styles[0].sheet.insertRule('.probe-0 { color: green; }', 1)
+        recorder.takeSubsequentFullSnapshot(1234)
+        jasmine.clock().tick(100)
+        const second = records.find((event) => event.type === RecordType.FullSnapshot && event.timestamp === 1234)
+        expect(second).toBeDefined()
+        styles.forEach((style) => expect(find(second.data.node, style.id).attributes._cssText).toBe(Array.from(style.sheet.cssRules, (rule) => rule.cssText).join('')))
+        const previousCount = records.length
+        input.value = 'still recording'
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        expect(records.slice(previousCount).some((event) => event.type === RecordType.IncrementalSnapshot && event.data.source === IncrementalSource.Input)).toBeTrue()
+        expect(failures).not.toHaveBeenCalled()
+      } finally {
+        if (recorder) recorder.stop()
+        jasmine.clock().uninstall()
+      }
+    })
+  })
+
+  it('should preserve a DOM-only full snapshot above 4 MiB', () => {
+    jasmine.clock().install()
+    spyOn(performance, 'now').and.returnValue(0)
+    for (let index = 0; index < 30; index += 1) {
+      const node = document.createElement('p')
+      node.id = 'large-dom-' + index
+      node.textContent = 'x'.repeat(150000)
+      container.appendChild(node)
+    }
+    const records = []
+    const failures = jasmine.createSpy('failure')
+    let recorder
+    try {
+      recorder = record({ emit: (event) => { records.push(event); return true },
+        configuration: { defaultPrivacyLevel: NodePrivacyLevel.ALLOW },
+        lifeCycle: createLifeCycle(), onFullSnapshotFailure: failures })
+      jasmine.clock().tick(100)
+      const snapshot = records.find((event) => event.type === RecordType.FullSnapshot)
+      expect(snapshot).toBeDefined()
+      const texts = []
+      const visit = (node) => {
+        if (node.attributes && /^large-dom-/.test(node.attributes.id)) texts.push(node.childNodes[0].textContent)
+        ;(node.childNodes || []).forEach(visit)
+      }
+      visit(snapshot.data.node)
+      expect(texts.length).toBe(30)
+      texts.forEach((text) => expect(text).toBe('x'.repeat(150000)))
+      expect(failures).not.toHaveBeenCalled()
+    } finally {
+      if (recorder) recorder.stop()
+      jasmine.clock().uninstall()
+    }
   })
 
   it('should cap an idle hour at 60 time anchors and stop the timer', () => {
@@ -212,6 +427,80 @@ describe('replay/record/record', () => {
         recorder.stop()
       }
       jasmine.clock().uninstall()
+    }
+  })
+
+  it('should pause periodic time anchors while hidden and resume them when visible', () => {
+    const originalVisibilityStateDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      'visibilityState'
+    )
+    jasmine.clock().install()
+    jasmine.clock().mockDate(new Date(1000))
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible'
+    })
+    const emittedRecords = []
+    let recorder
+
+    try {
+      recorder = record({
+        emit: (event) => emittedRecords.push(event),
+        configuration: {
+          defaultPrivacyLevel: NodePrivacyLevel.ALLOW
+        },
+        lifeCycle: createLifeCycle()
+      })
+      emittedRecords.length = 0
+
+      jasmine.clock().tick(SESSION_REPLAY_TIME_ANCHOR_INTERVAL)
+      expect(emittedRecords.length).toBe(1)
+
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden'
+      })
+      jasmine.clock().tick(1)
+
+      // Page-exit handling can still establish one exact hidden boundary.
+      expect(recorder.$rEmitTimeAnchor()).toBeTrue()
+      expect(emittedRecords.length).toBe(2)
+
+      jasmine.clock().tick(60 * SESSION_REPLAY_TIME_ANCHOR_INTERVAL)
+      expect(emittedRecords.length).toBe(2)
+
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible'
+      })
+      jasmine.clock().tick(SESSION_REPLAY_TIME_ANCHOR_INTERVAL)
+
+      expect(emittedRecords.length).toBe(3)
+      expect(emittedRecords[2]).toEqual(
+        jasmine.objectContaining({
+          type: SESSION_REPLAY_TIME_ANCHOR_RECORD_TYPE,
+          timestamp: 1000 + 62 * SESSION_REPLAY_TIME_ANCHOR_INTERVAL,
+          data: {
+            tag: SESSION_REPLAY_TIME_ANCHOR_TAG,
+            payload: {}
+          }
+        })
+      )
+    } finally {
+      if (recorder) {
+        recorder.stop()
+      }
+      jasmine.clock().uninstall()
+      if (originalVisibilityStateDescriptor) {
+        Object.defineProperty(
+          document,
+          'visibilityState',
+          originalVisibilityStateDescriptor
+        )
+      } else {
+        delete document.visibilityState
+      }
     }
   })
 
@@ -319,6 +608,38 @@ describe('replay/record/record', () => {
       attemptedBaselines[1].forEach((record, index) => {
         expect(record).toBe(attemptedBaselines[0][index])
       })
+    } finally {
+      if (recorder) {
+        recorder.stop()
+      }
+      jasmine.clock().uninstall()
+    }
+  })
+
+  it('should report an initial snapshot timeout when encoder backpressure outlasts the wall time limit', () => {
+    jasmine.clock().install()
+    let performanceTime = 0
+    spyOn(performance, 'now').and.callFake(() => performanceTime)
+    const onFullSnapshotFailure = jasmine.createSpy('onFullSnapshotFailure')
+    let recorder
+    try {
+      recorder = record({
+        emit: () => true,
+        $rEmitBaseline: () => false,
+        $rWasLastEmitBackpressured: () => true,
+        configuration: { defaultPrivacyLevel: NodePrivacyLevel.ALLOW },
+        lifeCycle: createLifeCycle(),
+        onFullSnapshotFailure
+      })
+
+      performanceTime = 30000
+      jasmine.clock().tick(32)
+      expect(onFullSnapshotFailure).not.toHaveBeenCalled()
+      performanceTime += 1
+      jasmine.clock().tick(32)
+      expect(onFullSnapshotFailure).toHaveBeenCalledOnceWith(
+        'initial_full_snapshot_serialization_timeout'
+      )
     } finally {
       if (recorder) {
         recorder.stop()
@@ -1217,6 +1538,8 @@ describe('replay/record/record', () => {
 
   it('should continue an initial full snapshot past one 50k-node slice', () => {
     jasmine.clock().install()
+    let performanceTime = 0
+    spyOn(performance, 'now').and.callFake(() => performanceTime)
     const emittedRecords = []
     const maxNodeCounts = []
     let serializerTaskCount = 0
@@ -1247,6 +1570,7 @@ describe('replay/record/record', () => {
               ) {
                 task.processedNodeCount = maxNodeCount
                 task.isMaxNodeCountReached = true
+                performanceTime += 1001
                 return false
               }
               task.isMaxNodeCountReached = false
@@ -1268,6 +1592,10 @@ describe('replay/record/record', () => {
 
       jasmine.clock().tick(1)
 
+      expect(
+        emittedRecords.some((event) => event.type === RecordType.FullSnapshot)
+      ).toBeFalse()
+      jasmine.clock().tick(16)
       expect(serializerTaskCount).toBe(2)
       expect(Math.max.apply(Math, maxNodeCounts)).toBeGreaterThan(
         SERIALIZATION_MAX_NODE_COUNT + 1
@@ -1406,7 +1734,7 @@ describe('replay/record/record', () => {
     }
   })
 
-  it('should reserve segment space above the full snapshot serializer cap', () => {
+  it('should keep yielding beyond 4 MiB until the entire full snapshot completes', () => {
     jasmine.clock().install()
     const maxApproxBytes = []
     const onFullSnapshotFailure = jasmine.createSpy(
@@ -1441,8 +1769,8 @@ describe('replay/record/record', () => {
               }
               maxApproxBytes.push(maxBytes)
               task.approxBytes = maxBytes
-              task.isMaxApproxBytesReached = true
-              return false
+              task.isMaxApproxBytesReached = maxBytes < 8 * 1024 * 1024
+              return !task.isMaxApproxBytesReached
             }
           }
           return task
@@ -1452,12 +1780,8 @@ describe('replay/record/record', () => {
       recorder.takeSubsequentFullSnapshot(1237)
       jasmine.clock().tick(1)
 
-      expect(Math.max.apply(Math, maxApproxBytes)).toBeLessThanOrEqual(
-        4 * 1024 * 1024 - 64 * 1024
-      )
-      expect(onFullSnapshotFailure).toHaveBeenCalledOnceWith(
-        'full_snapshot_serialization_watermark'
-      )
+      expect(Math.max.apply(Math, maxApproxBytes)).toBeGreaterThan(4 * 1024 * 1024)
+      expect(onFullSnapshotFailure).not.toHaveBeenCalled()
     } finally {
       if (recorder) {
         recorder.stop()
@@ -1466,7 +1790,7 @@ describe('replay/record/record', () => {
     }
   })
 
-  it('should abandon an oversized best-effort full snapshot and keep recording', () => {
+  it('should abandon an overly complex best-effort full snapshot and keep recording', () => {
     jasmine.clock().install()
     const emittedRecords = []
     const onFullSnapshotFailure = jasmine.createSpy(
@@ -1510,7 +1834,7 @@ describe('replay/record/record', () => {
                 return true
               }
               task.approxBytes = maxBytes
-              task.isMaxApproxBytesReached = true
+              task.isMaxNodeComplexityReached = true
               return false
             }
           }

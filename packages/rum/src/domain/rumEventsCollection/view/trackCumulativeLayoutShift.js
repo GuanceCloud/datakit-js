@@ -106,7 +106,7 @@ function slidingSessionWindow() {
       var shouldCreateNewWindow =
         startTime === undefined ||
         entry.startTime - endTime >= MAX_UPDATE_GAP ||
-        entry.startTime - startTime >= 5 * MAX_WINDOW_DURATION
+        entry.startTime - startTime >= MAX_WINDOW_DURATION
       var isMaxValue
 
       if (shouldCreateNewWindow) {

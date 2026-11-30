@@ -1,5 +1,107 @@
 # Changelog
 
+## v3.3.26
+
+- 修复会话回放首个快照超时后录制无法恢复的问题。同一视图最多重试一次，页面隐藏时延后重试，停止录制或切换视图时取消待执行的重试。
+- 修复 XHTML 表单、嵌套选项文本和 Shadow DOM 中的回放隐私处理。默认遮罩用户输入时保留按钮文案，并修正 Canvas 录制对隐私标记的识别。
+- 修复会话存储操作失败时的锁释放和队列恢复，保留最先发生的异常。
+- 修复资源采集对超长 data URL 的处理、Logs 控制台输出的回退，以及 RUM 布局偏移时间戳的单位。
+- 修复框架插件初始化期间的回调队列清理，恢复旧版 Demo 和 Nuxt 生产 Demo 的兼容性，并支持 npm 12 的发布检查。
+
+## v3.3.25
+
+- RUM 新增 `onInitSuccess`、`onInitError` 回调，支持识别初始化结果与远程配置回退，并修复重复启动和压缩 Worker 隔离问题。
+- Fetch 资源耗时与传输字节数优先使用浏览器提供的 Resource Timing，保留可用字段，避免并发请求重复匹配。采集过程不读取或克隆业务响应流。
+- 修复会话回放中过期的表单默认值、选中项和可编辑内容可能泄露的问题，统一回放和资源 URL 的隐私处理，收紧追踪请求的匹配范围。
+- 修复 Web 页面退出、断网重连及上传积压时的批次顺序和发送处理；修复带自定义 `toJSON` 的不可扩展对象无法上报的问题，保留业务对象的属性描述符。
+- 降低事件编码、URL 解析和回放压缩的开销，减少 Canvas 空闲调度和 Worker 内存占用。
+- 修复跨窗口元素的点击采集，改进 Angular 路由重复初始化、启动阶段错误缓存和 URL 查询参数的隐私处理。
+
+## v3.3.24
+
+- 优化 Core、RUM 和 Logs 默认 npm ESM 产物，逐文件精简代码，降低接入项目的构建开销；无需额外 Vite 插件。
+- 保留完整 SDK 功能、现有浏览器兼容目标、模块入口与共享 Core 实例，并组合原有 sourcemap，继续支持业务项目生成 sourcemap。
+- 发布前自动检查 ESM 导出、函数契约、getter 副作用、ES5 语法及 sourcemap 回溯，检查失败时阻止 npm 和 OSS 发布。
+
+## v3.3.23
+
+- 修复部分 WebView 在 load 回调后导航指标尚未就绪时丢失指标的问题，增加有上限且可取消的重试；WebKit DOM timing 不完整时优先采用有效的旧版 timing，保留可用的原生指标。
+- 为 RUM 和 Logs 增加 pagehide.persisted=false 的退出补发，并在发送前刷新当前 View 的停留时间和上下文；进入 BFCache 时不触发终止上报，终止 pagehide 不新增 Replay 编码或录制处理。
+- 修复 Bridge 模式下失焦、隐藏及恢复导致 View 提前结束和重复创建的问题，保留当前 View ID、延迟到达的导航指标和资源计数。
+- Bridge 恢复事件先捕获状态变化，再等待同步业务回调更新全局上下文后刷新 View；合并重复恢复信号，并在重新隐藏、退出或 View 结束时取消待执行刷新。
+- 保留退出准备过程中触发的批次刷新原因及取消卸载回调，规范回退导航时间戳；补齐传输类型声明及普通 Web、BFCache、Replay 回归测试。
+
+## v3.3.22
+
+- 完整 RUM 和 RUM Slim 支持读取 `_GUANCE_SYNTHETICS_PUBLIC_ID`、`_GUANCE_SYNTHETICS_RESULT_ID`，为 View、Action、Resource、Error 和 Long Task 上传拨测任务及执行结果关联字段，并标记 `session_type=synthetics`。
+- 支持标准拨测 Cookie 和旧版 SDK 后缀 Cookie，保留字符串全局变量优先级；标识后注入、切换和删除对后续事件生效，不改变采样率或 Replay 启动行为。
+- 补充 `beforeSend` 关联字段类型、中英文接入文档及浏览器验收示例；修正公共拨测 Cookie 名称的读取。
+
+## v3.3.21
+
+- 修复沿用已强制采样会话的新页面，在设置用户信息后再次调用 `setForcedSession()` 未立即更新 View 的问题。
+- 每次显式调用 `setForcedSession()` 都立即发送当前 View 的最新用户信息、全局 Context 和 View Context，保持当前有效会话及 View ID。
+- 内部 Replay 强制采样和会话轮询不增加额外请求；同步 RUM、RUM Slim 类型说明及上下文设置顺序示例。
+
+## v3.3.20
+
+- 修复已采样会话调用 `setForcedSession()` 后，当前 View 的最新用户信息未立即上报的问题。
+- 保持当前 View 和有效会话 ID，重复强制调用不会重复触发立即上报，普通批次与退出补发行为保持不变。
+
+## v3.3.19
+
+- fix(rum): immediately deliver the current View when `setForcedSession()` first forces an uncollected Session, preserving its `view_id` and reusing the existing first-View transport.
+- Keep repeated-force, already-collected Session, Session renewal, and Replay behavior unchanged; document the behavior for RUM and RUM Slim.
+
+## v3.3.18
+
+- fix(sdk): isolate internal Map usage from host applications that replace, omit, or partially implement the global Map constructor. Keep the native Map fast path when compatible and leave host globals unchanged.
+- fix(sdk): provide callable disabled RUM, Slim, and Logs APIs when SDK construction fails, and prevent monitor logging failures from escaping into application code.
+- fix(logs): restore context sanitization for named loggers created with createLogger().
+
+## v3.3.17
+
+- fix(rum): preserve complete DOM and CSS in Session Replay full snapshots without rejecting the baseline at the previous 4 MiB raw-size limit. Retain snapshot admission backpressure, privacy handling, and atomic baseline writes.
+- fix(rum): preserve viewport records across full-snapshot transitions so Replay retains the correct viewport when seeking or recovering a baseline.
+- fix(core): keep in-flight uploads and their response callbacks during page-exit flushing, and retain queued Replay payloads when beacon delivery is unavailable or over budget. Preserve ordinary RUM transport behavior and compatibility without native WeakSet.
+- fix(rum): retain the next valid full snapshot when permanent retry failure invalidates an older Replay generation, preventing dependent increments from being sent without their baseline.
+
+## v3.3.16
+
+- feat(rum): reuse the App Visitor ID in full and Slim WebView integrations when `visitorId.enabled` is enabled and an allowed native bridge synchronously provides a valid ID through `getVisitorid()`. Fall back to Web-generated IDs when unavailable; native ID lifetime and rotation remain App-managed, and `resetVisitorId()` does not rotate a valid native ID.
+- fix(rum): send the first eligible version of every initial or route View without waiting for the batch timer, while retaining the latest View updates for regular and page-exit delivery. Preserve sampling rules, compression fallback, and shared request limits.
+- fix(rum): let `setForcedSession()` and `startSessionReplayRecording({ force: true })` bypass error-only sampling gates and release existing error-only Replay buffers. Correct cross-tab Session renewal and expiration boundaries, and restore error sampling after a forced Session ends; `setForcedSession()` alone does not start Replay recording.
+- fix(core): preserve the script URL, line, and available column from `window.onerror` when an Error has no parseable stack frames, including script SyntaxErrors. Keep existing stack frames and do not fabricate missing locations.
+- fix(rum): retain large linked and inline CSS in Session Replay within the combined DOM and CSS full-snapshot budget, reducing missing styles caused by separate stylesheet limits or ordinary string limits. Preserve privacy rules and fallback behavior when CSS cannot be read or exceeds capacity.
+- fix(sdk): align public TypeScript declarations with runtime APIs across Core, RUM, Slim, and Logs. Export `TraceType` from full and Slim RUM, accept supported trace-format strings, restore legacy configuration aliases, and complete Logs forwarding, logger levels, and public type exports.
+- fix(core): use `application/json;charset=UTF-8` for JSON upload Content-Type, including compressed payloads.
+- docs: add SDK performance measurements and customer performance-check guides for CDN and npm integrations under `performance/`.
+
+## v3.3.15
+
+- chore: exclude local agent files from git and npm
+- fix(rum): preserve visitor request compatibility and buffered context
+- fix(demo): isolate visitor smoke sampling sessions
+- fix(rum): preserve visitor id request and context semantics
+- fix(rum): harden visitor id boundaries
+- chore: remove local visitor id report
+- feat(rum): add visitor id request headers
+- merge: retry session replay after internal failure
+- fix(rum): retry session replay after internal failure
+- fix: lock
+
+## v3.3.14
+
+- fix: update lock
+- test(rum): add Action privacy CN3 demo
+- Merge branch 'codex/fix-action-name-privacy' into dev
+- feat(rum): protect automatic action names
+- fix(rum): keep hidden replay boundary stable
+- fix(rum): pause replay anchors while hidden
+- fix(rum): handle view duration edge cases
+- fix(rum): bound view time spent by session expiration
+- fix: lock
+
 ## v3.3.13
 
 - fix: improve replay in-memory delivery reliability
@@ -46,6 +148,13 @@
 
 ## Unreleased
 
+- fix(rum): preserve cross-realm Fetch headers and retrying XHR Visitor IDs, support missing native WeakSet, and avoid duplicate context cloning while enriching pre-init events
+- fix(rum): preserve Fetch/XHR request semantics, Visitor ID rotation, and reserved header/context boundaries
+- feat(rum): add stable Visitor ID headers and RUM context with origin-safe matching and reset-safe storage fallback
+- chore(build): align RUM bundle budgets with Visitor ID request support
+- feat(rum): add opt-in DOM privacy controls for automatically collected Action names
+- fix(rum): stop Session Replay time anchors from extending hidden periods
+- fix(rum): end delayed-expiration Web Views at the actual Session boundary without limiting bridged WebView duration
 - fix(core): retry transient online network failures with bounded jittered backoff
 - fix(rum): preserve acknowledged Replay delivery while hidden and bound shared in-memory pressure
 - chore(build): keep the RUM bundle size gate aligned with Replay reliability overhead

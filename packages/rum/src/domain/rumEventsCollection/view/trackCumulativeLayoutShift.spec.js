@@ -216,4 +216,16 @@ describe('trackCumulativeLayoutShift', () => {
       time: 10
     })
   })
+
+  it('starts a new window at five seconds even when consecutive shifts are close', () => {
+    FakePerformanceObserver.supportedEntryTypes = ['layout-shift']
+    const callback = jasmine.createSpy()
+    const tracking = trackCumulativeLayoutShift({}, 0, callback)
+    FakePerformanceObserver.instance.callback({
+      getEntries: () => Array.from({ length: 11 }, (_, index) => ({ startTime: index * 500, value: 0.1 }))
+    })
+    expect(callback.calls.mostRecent().args[0].value).toBe(1)
+    tracking.stop()
+  })
+
 })

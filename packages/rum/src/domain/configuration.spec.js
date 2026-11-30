@@ -1,4 +1,5 @@
 import { TraceType, DefaultPrivacyLevel } from '@cloudcare/browser-core'
+import { startTracer } from './tracing/tracer'
 import { display } from '@cloudcare/browser-core'
 import { createCanvasObserver } from './replay/record/canvasObserver'
 import { setSerializedNodeId } from './replay/record/serializationUtils'
@@ -40,6 +41,8 @@ describe('rum configuration', () => {
     expect(configuration.sessionOnErrorSampleRate).toBe(0)
     expect(configuration.sessionReplayOnErrorSampleRate).toBe(0)
     expect(configuration.allowTraceHeaderWithoutSession).toBeFalse()
+    expect(configuration.visitorId).toEqual({ enabled: false })
+    expect(configuration.enablePrivacyForActionName).toBeFalse()
     expect(configuration.defaultPrivacyLevel).toBe(
       DefaultPrivacyLevel.MASK_USER_INPUT
     )
@@ -92,6 +95,7 @@ describe('rum configuration', () => {
       sessionOnErrorSampleRate: 10,
       sessionReplayOnErrorSampleRate: 20,
       allowTraceHeaderWithoutSession: true,
+      enablePrivacyForActionName: false,
       compressIntakeRequests: 1,
       replayCanvasEnabled: true,
       replayCanvasMode: 'auto',
@@ -114,6 +118,7 @@ describe('rum configuration', () => {
     expect(configuration.sessionOnErrorSampleRate).toBe(10)
     expect(configuration.sessionReplayOnErrorSampleRate).toBe(20)
     expect(configuration.allowTraceHeaderWithoutSession).toBeTrue()
+    expect(configuration.enablePrivacyForActionName).toBeFalse()
     expect(configuration.defaultPrivacyLevel).toBe(DefaultPrivacyLevel.ALLOW)
     expect(configuration.compressIntakeRequests).toBeTrue()
     expect(configuration.replayCanvasWorkerUrl).toBe('/canvas-worker.js')
@@ -140,6 +145,164 @@ describe('rum configuration', () => {
     expect(configuration.allowedTracingUrls[2].traceType).toBe(
       TraceType.JAEGER
     )
+  })
+
+  it('should build an enabled Visitor ID configuration with all matcher types', () => {
+    const stringMatcher = 'https://api.example.com/'
+    const regexpMatcher = /^https:\/\/gateway\.example\.com\//
+    const functionMatcher = (url) => url.indexOf('/security/') !== -1
+    const configuration = validateAndBuildRumConfiguration({
+      applicationId: 'app-1',
+      datakitUrl: 'https://datakit.example.com',
+      visitorId: {
+        enabled: true,
+        header: 'x-tw-vid',
+        match: [stringMatcher, regexpMatcher, functionMatcher],
+        ttlHours: 12
+      }
+    })
+
+    expect(configuration.visitorId).toEqual({
+      enabled: true,
+      header: 'x-tw-vid',
+      match: [stringMatcher, regexpMatcher, functionMatcher],
+      ttlHours: 12
+    })
+  })
+
+  it('should use the default Visitor ID TTL', () => {
+    const configuration = validateAndBuildRumConfiguration({
+      applicationId: 'app-1',
+      datakitUrl: 'https://datakit.example.com',
+      visitorId: {
+        enabled: true,
+        header: 'x-visitor-id',
+        match: ['https://api.example.com/']
+      }
+    })
+
+    expect(configuration.visitorId.ttlHours).toBe(24)
+  })
+
+  ;[
+    {
+      name: 'an uppercase header',
+      visitorId: {
+        enabled: true,
+        header: 'X-TW-VID',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'a tracing header',
+      visitorId: {
+        enabled: true,
+        header: 'traceparent',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'a Guance tracing header',
+      visitorId: {
+        enabled: true,
+        header: 'x-gc-trace-id',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'the SDK resource tracking header',
+      visitorId: {
+        enabled: true,
+        header: 'x-rum-resource-id',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'an authorization header',
+      visitorId: {
+        enabled: true,
+        header: 'authorization',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'an API key header',
+      visitorId: {
+        enabled: true,
+        header: 'x-custom-api-key',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'an authentication token header',
+      visitorId: {
+        enabled: true,
+        header: 'x-auth-token',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'a CSRF header',
+      visitorId: {
+        enabled: true,
+        header: 'x-csrf-token',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'a signature header',
+      visitorId: {
+        enabled: true,
+        header: 'x-request-signature',
+        match: ['https://api.example.com/']
+      }
+    },
+    {
+      name: 'an empty matcher list',
+      visitorId: {
+        enabled: true,
+        header: 'x-tw-vid',
+        match: []
+      }
+    },
+    {
+      name: 'an invalid matcher',
+      visitorId: {
+        enabled: true,
+        header: 'x-tw-vid',
+        match: [42]
+      }
+    },
+    {
+      name: 'an empty string matcher',
+      visitorId: {
+        enabled: true,
+        header: 'x-tw-vid',
+        match: ['']
+      }
+    },
+    {
+      name: 'a non-positive TTL',
+      visitorId: {
+        enabled: true,
+        header: 'x-tw-vid',
+        match: ['https://api.example.com/'],
+        ttlHours: 0
+      }
+    }
+  ].forEach(function (testCase) {
+    it('should reject Visitor ID configuration with ' + testCase.name, () => {
+      spyOn(display, 'error')
+
+      expect(
+        validateAndBuildRumConfiguration({
+          applicationId: 'app-1',
+          datakitUrl: 'https://datakit.example.com',
+          visitorId: testCase.visitorId
+        })
+      ).toBeUndefined()
+      expect(display.error).toHaveBeenCalled()
+    })
   })
 
   it('should enable WebSocket tracking only through its experimental flag', () => {
@@ -499,5 +662,31 @@ describe('rum configuration', () => {
     ).toBeUndefined()
 
     expect(displayErrorSpy.calls.count()).toBe(8)
+  })
+
+  it('keeps string trace rules within the configured host, port and path', () => {
+    const origin = 'https://services.example:810'
+    for (const key of ['allowedTracingUrls', 'allowedTracingOrigins', 'allowedDDTracingOrigins']) {
+      const config = validateAndBuildRumConfiguration({
+        applicationId: 'app', datakitUrl: 'https://intake.example', [key]: [origin],
+        injectTraceHeader: () => ({ 'x-sdk-case': 'allowed' })
+      })
+      const tracer = startTracer(config, { findTrackedSession: () => ({ id: 'session' }) })
+      for (const [url, allowed] of [[origin + '/orders', true], ['https://services.example:8100/orders', false]]) {
+        const context = { url, input: url }
+        tracer.traceFetch(context)
+        expect(new Headers(context.init && context.init.headers).has('x-sdk-case')).toBe(allowed)
+        const xhr = { setRequestHeader: jasmine.createSpy() }
+        tracer.traceXhr({ url }, xhr)
+        expect(xhr.setRequestHeader.calls.any()).toBe(allowed)
+      }
+    }
+    const tracer = startTracer({
+      tracingSampleRate: 100,
+      allowedTracingUrls: [{ match: origin + '/orders/', traceType: TraceType.DDTRACE }]
+    }, { findTrackedSession: () => ({ id: 'session' }) })
+    const context = { url: origin + '/billing', input: origin + '/billing' }
+    tracer.traceFetch(context)
+    expect(context.init).toBeUndefined()
   })
 })

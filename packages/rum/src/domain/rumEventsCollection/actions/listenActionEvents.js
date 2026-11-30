@@ -1,4 +1,9 @@
-import { addEventListener, DOM_EVENT, each } from '@cloudcare/browser-core'
+import {
+  addEventListener,
+  DOM_EVENT,
+  each,
+  isElementNode
+} from '@cloudcare/browser-core'
 
 export function listenActionEvents(events) {
   var selectionEmptyAtPointerDown
@@ -85,7 +90,8 @@ function isSelectionEmpty() {
 }
 function isValidPointerEvent(event) {
   return (
-    event.target instanceof Element &&
+    event.target &&
+    isElementNode(event.target) &&
     // Only consider 'primary' pointer events for now. Multi-touch support could be implemented in
     // the future.
     event.isPrimary !== false

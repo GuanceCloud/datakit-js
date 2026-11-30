@@ -134,9 +134,8 @@ function processViewUpdate(view, configuration, recorderApi, pageStateHistory) {
         view.commonViewMetrics,
         'cumulativeLayoutShift.value'
       ),
-      cumulative_layout_shift_time: findByPath(
-        view.commonViewMetrics,
-        'cumulativeLayoutShift.time'
+      cumulative_layout_shift_time: toServerDuration(
+        findByPath(view.commonViewMetrics, 'cumulativeLayoutShift.time')
       ),
       cumulative_layout_shift_target_selector: findByPath(
         view.commonViewMetrics,
@@ -238,6 +237,7 @@ function processViewUpdate(view, configuration, recorderApi, pageStateHistory) {
     )
   })
   return {
+    isForcedSessionUpdate: view.isForcedSessionUpdate,
     rawRumEvent: viewEvent,
     startTime: view.startClocks.relative,
     domainContext: {

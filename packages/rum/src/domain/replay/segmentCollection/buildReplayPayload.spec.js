@@ -24,6 +24,15 @@ describe('buildReplayPayload', () => {
     ])
   })
 
+  it('covers the serialized multipart including long Unicode values, line breaks and the filename', async () => {
+    const payload = buildReplayPayload(new Uint8Array(38000), {
+      session: { id: 's-"末' }, start: 1, service: '服务\nx'.repeat(1900), env: 'a\rb'
+    }, 38000)
+    const wire = await new Response(payload.data).arrayBuffer()
+    expect(payload.$rExitBytesCount).toBeGreaterThanOrEqual(wire.byteLength)
+    expect(payload.$rExitBytesCount).toBeLessThan(wire.byteLength + 1000)
+  })
+
   it('should build replay payload form data and byte count', () => {
     const data = new Uint8Array([1, 2, 3, 4])
     const metadata = {

@@ -30,6 +30,44 @@ describe('rum angular plugin', () => {
     expect(plugin.getConfigurationTelemetry()).toEqual({ router: true })
   })
 
+  it('reuses the Router subscription and initial View when retrying with a fresh plugin', () => {
+    const callbacks = []
+    const router = {
+      navigated: true, url: '/home', routerState: { snapshot: { root: {} } },
+      events: { subscribe(callback) { callbacks.push(callback); return { unsubscribe() {} } } }
+    }
+    const rum = { startView: jasmine.createSpy('startView') }
+    const context = { publicApi: rum, initConfiguration: {} }
+    angularPlugin({ router, getViewName: () => 'original' }).onInit(context)
+    angularPlugin({ router, getViewName: () => 'corrected' }).onInit(context)
+    expect(callbacks.length).toBe(1)
+    expect(rum.startView).toHaveBeenCalledTimes(1)
+    callbacks[0](new NavigationEnd(2, '/orders', '/orders'))
+    expect(rum.startView).toHaveBeenCalledTimes(2)
+    expect(rum.startView.calls.mostRecent().args[0].name).toBe('corrected')
+    const otherRum = { startView: jasmine.createSpy('otherView') }
+    angularPlugin({ router }).onInit({ publicApi: otherRum, initConfiguration: {} })
+    expect(callbacks.length).toBe(2)
+    expect(otherRum.startView).toHaveBeenCalledTimes(1)
+  })
+
+  it('unsubscribes the previous plugin-owned Router when the integration changes', () => {
+    const context = { publicApi: { startView() {} }, initConfiguration: {} }
+    function createRouter() {
+      const unsubscribe = jasmine.createSpy('unsubscribe')
+      const router = { events: { subscribe: () => ({ unsubscribe }) } }
+      return { router, unsubscribe }
+    }
+    const first = createRouter()
+    const second = createRouter()
+    angularPlugin({ router: first.router }).onInit(context)
+    angularPlugin({ router: second.router }).onInit(context)
+    expect(first.unsubscribe).toHaveBeenCalledTimes(1)
+    expect(second.unsubscribe).not.toHaveBeenCalled()
+    angularPlugin({ router: true }).onInit(context)
+    expect(second.unsubscribe).toHaveBeenCalledTimes(1)
+  })
+
   it('should retain errors before initialization and unwrap Angular errors', () => {
     const addError = jasmine.createSpy('addError')
     const rum = {}
@@ -53,6 +91,25 @@ describe('rum angular plugin', () => {
         startClocks: jasmine.any(Object)
       })
     )
+  })
+
+  it('keeps the latest 500 errors until the Router configuration is accepted', () => {
+    const first = jasmine.createSpy('rejected handler')
+    const accepted = jasmine.createSpy('accepted handler')
+    const rum = { startView() {} }
+    let ready
+    const context = { publicApi: rum, initConfiguration: {}, onConfigurationReady(cb) { ready = cb } }
+
+    angularPlugin({ router: true }).onInit({ ...context, addError: first })
+    for (let i = 0; i < 505; i++) addAngularError('queued ' + i)
+    angularPlugin({ router: true }).onInit({ ...context, addError: accepted })
+    expect(first).not.toHaveBeenCalled()
+    expect(accepted).not.toHaveBeenCalled()
+    ready()
+    expect(accepted.calls.allArgs().map(([event]) => event.error))
+      .toEqual(Array.from({ length: 500 }, (_, i) => 'queued ' + (i + 5)))
+    addAngularError('live')
+    expect(accepted.calls.mostRecent().args[0].error).toBe('live')
   })
 
   it('should preserve an existing Angular error handler', () => {
@@ -102,7 +159,25 @@ describe('rum angular plugin', () => {
     ).toBe('/missing/page')
   })
 
-  it('should track completed navigation and ignore guards and query-only changes', () => {
+  it('uses the browser URL for the home view when the router has already navigated', () => {
+    const rum = { startView: jasmine.createSpy('startView') }
+    const router = {
+      navigated: true,
+      url: '/',
+      routerState: { snapshot: { root: { children: [] } } },
+      events: { subscribe: jasmine.createSpy('subscribe') }
+    }
+
+    trackAngularRouter(router, rum)
+
+    expect(rum.startView).toHaveBeenCalledOnceWith({
+      name: '/',
+      excludeHashRouteOuterQuery: true,
+      context: { framework: 'angular', router: 'angular-router' }
+    })
+  })
+
+  it('uses the browser URL for a dynamic route and ignores guards and query-only changes', () => {
     const rum = {
       startView: jasmine.createSpy('startView')
     }
@@ -146,6 +221,8 @@ describe('rum angular plugin', () => {
         shouldActivate: true
       }
     )
+    expect(rum.startView).not.toHaveBeenCalled()
+
     routerSubscriber(
       new NavigationEnd(
         2,
@@ -153,6 +230,15 @@ describe('rum angular plugin', () => {
         '/orders/42?tab=items'
       )
     )
+    expect(rum.startView).toHaveBeenCalledOnceWith({
+      name: '/orders/:id',
+      excludeHashRouteOuterQuery: true,
+      context: {
+        framework: 'angular',
+        router: 'angular-router'
+      }
+    })
+
     routerSubscriber(
       new NavigationEnd(
         3,
@@ -160,15 +246,7 @@ describe('rum angular plugin', () => {
         '/orders/42?tab=summary'
       )
     )
-
-    expect(rum.startView).toHaveBeenCalledOnceWith({
-      name: '/orders/:id',
-      url: '/orders/42?tab=items',
-      context: {
-        framework: 'angular',
-        router: 'angular-router'
-      }
-    })
+    expect(rum.startView).toHaveBeenCalledTimes(1)
   })
 
   it('should expose Angular environment providers', () => {

@@ -316,6 +316,48 @@ describe('errorCollection', () => {
     expect(setErrorForSession).not.toHaveBeenCalled()
   })
 
+  it('should use the renewed sampling state after starting in a forced session', () => {
+    const lifeCycle = new LifeCycle()
+    const setErrorForSession = jasmine.createSpy('setErrorForSession')
+    let session = {
+      isSessionForced: true,
+      isErrorSession: false,
+      errorSessionReplayAllowed: false,
+      sessionHasError: false
+    }
+    const collection = startErrorCollection(
+      lifeCycle,
+      {},
+      { findTrackedSession: () => session, setErrorForSession },
+      { wasInPageStateAt: () => true }
+    )
+    const error = {
+      error: 'renewed error-only session',
+      startClocks: { relative: 10, timeStamp: 20 }
+    }
+
+    collection.addError(error)
+    expect(setErrorForSession).not.toHaveBeenCalled()
+
+    session = {
+      isSessionForced: false,
+      isErrorSession: true,
+      errorSessionReplayAllowed: true,
+      sessionHasError: false
+    }
+    lifeCycle.notify(LifeCycleEventType.SESSION_RENEWED)
+    collection.addError(error)
+    collection.addError(error)
+    expect(setErrorForSession).toHaveBeenCalledTimes(1)
+
+    session.isSessionForced = true
+    session.isErrorSession = false
+    session.errorSessionReplayAllowed = false
+    lifeCycle.notify(LifeCycleEventType.SESSION_RENEWED)
+    collection.addError(error)
+    expect(setErrorForSession).toHaveBeenCalledTimes(1)
+  })
+
   it('should forward errors without marking sessions that are not error sessions', () => {
     const lifeCycle = new LifeCycle()
     const setErrorForSession = jasmine.createSpy('setErrorForSession')

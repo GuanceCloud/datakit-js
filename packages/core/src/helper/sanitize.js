@@ -1,3 +1,4 @@
+import { isSafeKey } from './isSafeKey'
 import { display } from './display'
 import { ONE_KIBI_BYTE } from './byteUtils'
 import { detachToJsonMethod } from './serialisation/jsonStringify'
@@ -34,8 +35,17 @@ export function sanitize(source, maxCharacterCount) {
   }
   // Unbind any toJSON function we may have on [] or {} prototypes
   var restoreObjectPrototypeToJson = detachToJsonMethod(Object.prototype)
-  var restoreArrayPrototypeToJson = detachToJsonMethod(Array.prototype)
+  var restoreArrayPrototypeToJson
+  try {
+    restoreArrayPrototypeToJson = detachToJsonMethod(Array.prototype)
+    return sanitizeValue(source, maxCharacterCount)
+  } finally {
+    if (restoreArrayPrototypeToJson) restoreArrayPrototypeToJson()
+    restoreObjectPrototypeToJson()
+  }
+}
 
+function sanitizeValue(source, maxCharacterCount) {
   // Initial call to sanitizeProcessor - will populate containerQueue if source is an Array or a plain Object
   var containerQueue = []
   var visitedObjectsWithPath = new WeakMap()
@@ -90,7 +100,7 @@ export function sanitize(source, maxCharacterCount) {
     } else {
       for (var key in containerToProcess.source) {
         if (
-          Object.prototype.hasOwnProperty.call(containerToProcess.source, key)
+          isSafeKey(key) && Object.prototype.hasOwnProperty.call(containerToProcess.source, key)
         ) {
           var targetData = sanitizeProcessor(
             containerToProcess.source[key],
@@ -118,10 +128,6 @@ export function sanitize(source, maxCharacterCount) {
       }
     }
   }
-
-  // Rebind detached toJSON functions
-  restoreObjectPrototypeToJson()
-  restoreArrayPrototypeToJson()
 
   return sanitizedData
 }

@@ -1,6 +1,7 @@
 const path = require('path')
 const webpackBase = require('../../webpack.base')
 module.exports = (env, args) => {
+  const domOnly = Boolean(env && env.domOnly)
   const config = webpackBase({
     mode: args.mode,
     compressPasses: args.mode === 'production' ? 2 : undefined,
@@ -8,7 +9,7 @@ module.exports = (env, args) => {
     mangleTopLevel: args.mode === 'production',
     propertyMangleBuiltins: args.mode === 'production',
     entry: path.resolve(__dirname, 'src/index.js'),
-    filename: 'dataflux-rum.js',
+    filename: domOnly ? 'dataflux-rum-dom.js' : 'dataflux-rum.js',
     path:
       args.mode === 'development'
         ? path.resolve(__dirname, 'demo')
@@ -24,6 +25,12 @@ module.exports = (env, args) => {
       __dirname,
       '../core/src/index.js'
     )
+  }
+  if (domOnly) {
+    const canvasStub = path.resolve(__dirname, 'src/domain/replay/record/canvasCommandObserverStub.js')
+    config.resolve.alias['./replayCanvasSupported$'] = canvasStub
+    config.resolve.alias['./canvasCommandObserver$'] = canvasStub
+    config.resolve.alias['./canvasContinuousScheduler$'] = canvasStub
   }
   return config
 }

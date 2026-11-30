@@ -84,6 +84,125 @@ describe('tracer', () => {
     )
   })
 
+  it('should preserve business headers while tracing a cross-realm Request without Visitor ID', async () => {
+    const iframe = document.createElement('iframe')
+    document.body.appendChild(iframe)
+    try {
+      const url = location.origin + '/api/cross-realm'
+      const context = {
+        url,
+        input: new iframe.contentWindow.Request(url, {
+          method: 'POST', body: 'traced-body',
+          headers: { authorization: 'Bearer test-only', 'x-business': 'preserved' }
+        })
+      }
+      const tracer = startTracer({
+        allowedTracingUrls: [{ match: url, traceType: TraceType.DDTRACE }],
+        tracingSampleRate: 100
+      }, {
+        findTrackedSession: () => ({ id: '00000000-0000-0000-0000-000000000001' })
+      })
+      tracer.traceFetch(context)
+      const request = new Request(context.input, context.init)
+      expect(request.headers.get('authorization')).toBe('Bearer test-only')
+      expect(request.headers.get('x-business')).toBe('preserved')
+      expect(request.headers.has('x-datadog-trace-id')).toBeTrue()
+      expect(await request.text()).toBe('traced-body')
+    } finally {
+      iframe.remove()
+    }
+  })
+
+  it('should prevent injectTraceHeader from overwriting the Visitor ID header', () => {
+    const tracer = startTracer(
+      {
+        allowedTracingUrls: [
+          {
+            match: 'https://example.com/api',
+            traceType: TraceType.DDTRACE
+          }
+        ],
+        tracingSampleRate: 100,
+        visitorId: {
+          enabled: true,
+          header: 'x-tw-vid'
+        },
+        injectTraceHeader: () => ({
+          'x-tw-vid': 'custom-value',
+          'x-extra-trace': 'kept'
+        })
+      },
+      {
+        findTrackedSession: () => ({
+          id: '00000000-0000-0000-0000-000000000001'
+        })
+      }
+    )
+    const context = {
+      url: 'https://example.com/api/orders',
+      visitorId: 'sdk-managed-value',
+      input: new Request('https://example.com/api/orders', {
+        headers: {
+          'x-tw-vid': 'sdk-managed-value'
+        }
+      }),
+      init: undefined
+    }
+
+    tracer.traceFetch(context)
+
+    expect(context.input.headers.get('x-tw-vid')).toBe('sdk-managed-value')
+    expect(context.input.headers.get('x-extra-trace')).toBe('kept')
+  })
+
+  ;['fetch Request', 'fetch init', 'XHR'].forEach((requestType) => {
+    it('should keep custom tracing headers when Visitor ID was not injected into ' + requestType, () => {
+      const tracer = startTracer(
+        {
+          allowedTracingUrls: [
+            {
+              match: 'https://example.com/api',
+              traceType: TraceType.DDTRACE
+            }
+          ],
+          tracingSampleRate: 100,
+          visitorId: {
+            enabled: true,
+            header: 'x-tw-vid',
+            match: ['https://example.com/api/security/']
+          },
+          injectTraceHeader: () => ({ 'x-tw-vid': 'custom-value' })
+        },
+        {
+          findTrackedSession: () => ({
+            id: '00000000-0000-0000-0000-000000000001'
+          })
+        }
+      )
+      const context = { url: 'https://example.com/api/public/orders' }
+
+      if (requestType === 'XHR') {
+        const xhr = { setRequestHeader: jasmine.createSpy('setRequestHeader') }
+        tracer.traceXhr(context, xhr)
+        expect(xhr.setRequestHeader).toHaveBeenCalledWith(
+          'x-tw-vid',
+          'custom-value'
+        )
+      } else {
+        context.input =
+          requestType === 'fetch Request'
+            ? new Request(context.url)
+            : context.url
+        tracer.traceFetch(context)
+        const headers =
+          requestType === 'fetch Request'
+            ? context.input.headers
+            : new Headers(context.init.headers)
+        expect(headers.get('x-tw-vid')).toBe('custom-value')
+      }
+    })
+  })
+
   it('should inject xhr headers only when url matches and a session exists', () => {
     const tracer = startTracer(
       {

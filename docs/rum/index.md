@@ -235,6 +235,37 @@ import { datafluxRum } from '@cloudcare/browser-rum'
 datafluxRum.setUser({ id: '1234', name: 'John Doe', email: 'john@doe.com' })
 ```
 
+## Correlating Browser Synthetic Tests
+
+Before page scripts initialize RUM, the test runner can inject:
+
+```js
+window._GUANCE_SYNTHETICS_PUBLIC_ID = 'browser-test-id'
+window._GUANCE_SYNTHETICS_RESULT_ID = 'unique-execution-result-id'
+```
+
+Both RUM and RUM Slim attach non-empty IDs as `synthetics.test_id` and
+`synthetics.result_id` to collected View, Action, Resource, Error and Long Task
+events, including the event passed to `beforeSend`. Transport tags are
+`synthetics_test_id` and `synthetics_result_id`; `session_type` becomes `synthetics`
+when either ID is present. Each ID is optional. The legacy
+`_DATAFLUX_SYNTHETICS_BROWSER` session marker remains supported.
+
+String globals take precedence over the corresponding readable cookies,
+`guance-synthetics-public-id` and `guance-synthetics-result-id`. Legacy cookie names
+with the shared SDK cookie suffix remain supported; the public names take precedence.
+Non-string globals
+fall back to cookies. An empty string global also takes precedence, but produces
+no correlation field. IDs are read whenever an event is assembled; later changes
+do not rewrite previously sent events. Reinject globals on each page navigation
+or set cookies for the target domain. Use an isolated browser context and a unique
+result ID for each execution to prevent stale correlation.
+
+These IDs do not change sampling or start Replay. Configure `sessionSampleRate: 100`
+for full collection during a test. Replay continues to follow its existing sampling
+and recording configuration and is linked through `session_id` and `view_id`.
+The synthetic-test platform must store and use the same task and result IDs.
+
 ## Runtime Session Control
 
 Calling `startSession()` immediately ends the current session and creates a new
@@ -256,6 +287,26 @@ datafluxRum.startSessionReplayRecording({ force: true })
 
 Forced sessions receive a `session_id` and are marked with
 `session.is_forced_session: true`.
+You can also call `setForcedSession()` to force tracking of the current session,
+preserving its ID while it remains active. Every call immediately sends the
+latest version of the current View, including its user, global context and View
+context, even when the session is already forced. The active View ID is preserved.
+Set the required context before calling this method. Each call requests one
+immediate send through `beforeSend` and the usual transport limits; there is no need to
+call it after every context change.
+
+```js
+datafluxRum.setUser({ id: userId })
+datafluxRum.setGlobalContextProperty('vip_force_replay', true)
+datafluxRum.setForcedSession()
+```
+
+Forced sessions send RUM and Replay
+without waiting for an error, including any existing error-only replay buffer.
+This method does not itself request recording; use
+`startSessionReplayRecording({ force: true })` to start recording.
+Calling `setForcedSession()` alone does not change sampling configuration for
+subsequent sessions.
 
 ## Session Replay Configuration
 

@@ -1,3 +1,4 @@
+import { SDKMap } from '@cloudcare/browser-core'
 import {
   instrumentSetter,
   instrumentMethod,
@@ -45,11 +46,6 @@ var SCROLL_OBSERVER_THRESHOLD = 100
 var VISUAL_VIEWPORT_OBSERVER_THRESHOLD = 200
 var MAX_TRACKED_RADIO_GROUPS = 256
 var MAX_INPUT_SETTER_PROTOTYPES = 36
-var INPUT_TAG_NAMES = {
-  INPUT: true,
-  TEXTAREA: true,
-  SELECT: true
-}
 
 var recordIds = new WeakMap()
 let nextId = 1
@@ -529,11 +525,11 @@ export function initInputObserver(
     instrumentedInputPrototypes.add(prototype)
     instrumentedInputPrototypeCount += 1
     var properties =
-      node.tagName === 'TEXTAREA'
+      node.localName === 'textarea'
         ? ['value']
         : [
             'value',
-            node.tagName === 'INPUT' ? 'checked' : 'selectedIndex'
+            node.localName === 'input' ? 'checked' : 'selectedIndex'
           ]
     properties.forEach(function (property) {
       setterInstrumentationStoppers.push(
@@ -649,7 +645,7 @@ export function initInputObserver(
     var rootState = radioGroupStateByRoot.get(root)
     if (!rootState) {
       rootState = {
-        groupsWithoutForm: new Map(),
+        groupsWithoutForm: new SDKMap(),
         groupsByForm: new WeakMap()
       }
       radioGroupStateByRoot.set(root, rootState)
@@ -659,7 +655,7 @@ export function initInputObserver(
     }
     var formGroups = rootState.groupsByForm.get(form)
     if (!formGroups) {
-      formGroups = new Map()
+      formGroups = new SDKMap()
       rootState.groupsByForm.set(form, formGroups)
     }
     return formGroups
@@ -712,7 +708,8 @@ export function initInputObserver(
 }
 
 function isInputElement(target) {
-  return !!target && INPUT_TAG_NAMES[target.tagName]
+  var tagName = target && target.localName
+  return tagName === 'input' || tagName === 'textarea' || tagName === 'select'
 }
 
 export function initStyleSheetObserver(

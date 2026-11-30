@@ -156,4 +156,68 @@ describe('sessionStoreOperations', () => {
       /^[0-9a-f-]+--1704067200000$/
     )
   })
+
+  for (const failingStep of ['retrieveSession', 'persistSession', 'process', 'after']) {
+    it('continues with each queued strategy after a failure in ' + failingStep, () => {
+      let stored = { id: 'first' }
+      const second = jasmine.createSpy('second')
+      const secondStrategy = { retrieveSession: () => ({ id: 'second' }) }
+      const fail = () => {
+        processSessionStoreOperations({ process: second }, secondStrategy)
+        throw new Error(failingStep)
+      }
+      const strategy = {
+        isLockEnabled: true,
+        retrieveSession: () => stored,
+        persistSession: session => { stored = session }
+      }
+      const operations = { process: session => session, after() {} }
+      if (failingStep in strategy) strategy[failingStep] = fail
+      else operations[failingStep] = fail
+      expect(() => processSessionStoreOperations(operations, strategy)).toThrowError(failingStep)
+      expect(second).toHaveBeenCalledOnceWith({ id: 'second' })
+      expect(stored.lock).toBeUndefined()
+    })
+  }
+
+  it('preserves the original error when lock release throws and when later queued ops also fail', () => {
+    let stored = { id: 'first' }
+    let persistCalls = 0
+    const strategy = {
+      isLockEnabled: true,
+      retrieveSession: () => stored,
+      persistSession: (session) => {
+        persistCalls += 1
+        if (persistCalls === 1) {
+          stored = session
+          return
+        }
+        throw new Error('unlock-failed')
+      }
+    }
+    const secondStrategy = {
+      isLockEnabled: false,
+      retrieveSession: () => ({ id: 'second' }),
+      persistSession: () => {}
+    }
+    const second = jasmine.createSpy('second').and.throwError('second-failure')
+
+    expect(() =>
+      processSessionStoreOperations(
+        {
+          process: () => {
+            processSessionStoreOperations(
+              { process: second },
+              secondStrategy
+            )
+            throw new Error('original-process-error')
+          }
+        },
+        strategy
+      )
+    ).toThrowError('original-process-error')
+    expect(persistCalls).toBe(2)
+    expect(second).toHaveBeenCalledOnceWith({ id: 'second' })
+  })
+
 })

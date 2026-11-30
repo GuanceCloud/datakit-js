@@ -7,6 +7,15 @@
     "moduleResolution": "Bundler",
     "noEmit": true,
     "paths": {
+      "@cloudcare/browser-core": [
+        "packages/core/types/index.d.ts"
+      ],
+      "@cloudcare/browser-rum": [
+        "packages/rum/types/index.d.ts"
+      ],
+      "@cloudcare/browser-rum-slim": [
+        "packages/rum-slim/types/index.d.ts"
+      ],
       "@angular/router": ["packages/rum-angular/node_modules/@angular/router"]
     },
     "skipLibCheck": true,

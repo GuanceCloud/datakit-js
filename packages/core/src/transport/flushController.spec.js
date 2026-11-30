@@ -4,27 +4,117 @@ import { createFlushController } from './flushController'
 describe('flushController', () => {
   let pageExitObservable
   let sessionExpireObservable
+  let flushRequestObservable
   let flushController
   let flushSpy
+  let flushSubscription
 
   beforeEach(() => {
     jasmine.clock().install()
 
     pageExitObservable = new Observable()
     sessionExpireObservable = new Observable()
+    flushRequestObservable = new Observable()
     flushController = createFlushController({
       messagesLimit: 2,
       bytesLimit: 10,
       durationLimit: 100,
       pageExitObservable,
-      sessionExpireObservable
+      sessionExpireObservable,
+      flushRequestObservable
     })
     flushSpy = jasmine.createSpy('flushSpy')
-    flushController.flushObservable.subscribe(flushSpy)
+    flushSubscription = flushController.flushObservable.subscribe(flushSpy)
   })
 
   afterEach(() => {
+    flushSubscription.unsubscribe()
     jasmine.clock().uninstall()
+  })
+
+  ;['before_unload', 'visibility_hidden', 'page_frozen'].forEach(reason => {
+    it(`should prepare even an empty batch before flushing (${reason})`, () => {
+      const onCancel = jasmine.createSpy('onCancel')
+      const event = { reason, $rOnCancel: onCancel }
+      const order = []
+      flushController.prepareUrgentFlushObservable.subscribe(received => {
+        expect(received).toBe(event)
+        order.push('prepare')
+        flushController.notifyBeforeAddMessage(3)
+        flushController.notifyAfterAddMessage()
+      })
+      flushSpy.and.callFake(() => order.push('flush'))
+      pageExitObservable.notify(event)
+      expect(order).toEqual(['prepare', 'flush'])
+      expect(flushSpy).toHaveBeenCalledWith({ reason, messagesCount: 1, bytesCount: 3 })
+    })
+
+    ;['bytes-before', 'bytes-after', 'messages', 'explicit', 'session'].forEach(limit => {
+      it(`should retain ${reason} for a ${limit} flush during preparation`, () => {
+        flushController.notifyBeforeAddMessage(limit === 'bytes-before' ? 8 : 3)
+        flushController.notifyAfterAddMessage()
+        flushController.prepareUrgentFlushObservable.subscribe(() => {
+          if (limit === 'bytes-after') {
+            flushController.notifyAfterAddMessage(7)
+          } else if (limit === 'explicit') {
+            flushRequestObservable.notify('view_created')
+          } else if (limit === 'session') {
+            sessionExpireObservable.notify()
+          } else {
+            flushController.notifyBeforeAddMessage(3)
+            flushController.notifyAfterAddMessage()
+          }
+        })
+        pageExitObservable.notify({ reason })
+        expect(flushSpy.calls.count()).toBe(2)
+        expect(flushSpy.calls.allArgs().every(([event]) => event.reason === reason)).toBeTrue()
+        flushSpy.calls.reset()
+        flushController.notifyBeforeAddMessage(3)
+        flushRequestObservable.notify('view_created')
+        expect(flushSpy.calls.first().args[0].reason).toBe('view_created')
+      })
+    })
+  })
+
+  it('should restore the outer reason after nested preparation', () => {
+    flushController.prepareUrgentFlushObservable.subscribe(event => {
+      if (event.reason === 'before_unload') {
+        pageExitObservable.notify({ reason: 'visibility_hidden' })
+        flushController.notifyBeforeAddMessage(3)
+        flushRequestObservable.notify('view_created')
+      }
+    })
+    pageExitObservable.notify({ reason: 'before_unload' })
+    expect(flushSpy.calls.allArgs().map(([event]) => event.reason)).toEqual([
+      'visibility_hidden', 'before_unload', 'before_unload'
+    ])
+  })
+
+  it('should flush buffered data and restore the reason if preparation throws', () => {
+    flushController.notifyBeforeAddMessage(3)
+    flushController.prepareUrgentFlushObservable.subscribe(() => { throw new Error('prepare failed') })
+    expect(() => pageExitObservable.notify({ reason: 'before_unload' })).toThrowError('prepare failed')
+    expect(flushSpy.calls.first().args[0].reason).toBe('before_unload')
+    flushController.notifyBeforeAddMessage(3)
+    flushRequestObservable.notify('view_created')
+    expect(flushSpy.calls.mostRecent().args[0].reason).toBe('view_created')
+  })
+
+  it('should restore the reason even if the exit flush throws', () => {
+    flushSpy.and.throwError('send failed')
+    expect(() => pageExitObservable.notify({ reason: 'before_unload' })).toThrowError('send failed')
+    flushSpy.and.stub()
+    flushController.notifyBeforeAddMessage(3)
+    flushRequestObservable.notify('view_created')
+    expect(flushSpy.calls.mostRecent().args[0].reason).toBe('view_created')
+  })
+
+  it('should stop preparation when the batch unsubscribes', () => {
+    const prepare = jasmine.createSpy('prepare')
+    flushController.prepareUrgentFlushObservable.subscribe(prepare)
+    flushSubscription.unsubscribe()
+    pageExitObservable.notify({ reason: 'before_unload' })
+    expect(prepare).not.toHaveBeenCalled()
   })
 
   it('should flush when the messages limit is reached', () => {
@@ -98,6 +188,37 @@ describe('flushController', () => {
     flushSpy.calls.reset()
     sessionExpireObservable.notify()
     expect(flushSpy).not.toHaveBeenCalled()
+  })
+
+  it('should flush on request and start a fresh duration deadline for later messages', () => {
+    flushRequestObservable.notify('view_created')
+    expect(flushSpy).not.toHaveBeenCalled()
+
+    flushController.notifyBeforeAddMessage(3)
+    jasmine.clock().tick(60)
+    flushRequestObservable.notify('view_created')
+    expect(flushSpy).toHaveBeenCalledOnceWith({
+      reason: 'view_created',
+      messagesCount: 1,
+      bytesCount: 3
+    })
+    expect(flushController.getMessagesCount()).toBe(0)
+
+    flushSpy.calls.reset()
+    flushController.notifyBeforeAddMessage(4)
+    jasmine.clock().tick(99)
+    expect(flushSpy).not.toHaveBeenCalled()
+    jasmine.clock().tick(1)
+    expect(flushSpy).toHaveBeenCalledOnceWith({
+      reason: 'duration_limit',
+      messagesCount: 1,
+      bytesCount: 4
+    })
+  })
+
+  it('should stop listening for flush requests when the batch unsubscribes', () => {
+    flushSubscription.unsubscribe()
+    expect(flushRequestObservable.observers.length).toBe(0)
   })
 
   it('should cancel the duration timer when all messages are removed', () => {

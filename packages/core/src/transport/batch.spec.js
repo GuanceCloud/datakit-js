@@ -7,6 +7,104 @@ import { createBatch, processedMessageByDataMap } from './batch'
 import { createFlushController } from './flushController'
 
 describe('batch', () => {
+  it('preserves the wire representation of escaped tags, Unicode, zero and false', () => {
+    const mapped = processedMessageByDataMap({
+      type: 'view', date: 123, service: 'a, b=c', view: { time_spent: 0 },
+      context: { service: 'blocked', off: false, missing: null, caption: '茶🙂 "x"' }
+    })
+    expect(mapped.rowData).toEqual({
+      tags: { service: 'a, b=c' },
+      fields: { time_spent: 0, off: false, caption: '茶🙂 "x"', custom_keys: '["off","caption"]' },
+      measurement: 'view', time: 123
+    })
+    expect(mapped.rowStr).toBe(
+      'view,service=a\\,\\ b\\=c time_spent=0,off=false,caption="茶🙂 \\"x\\"",custom_keys="[\\"off\\",\\"caption\\"]" 123'
+    )
+  })
+
+  ;[true, false].forEach(sendContentTypeByJson => {
+    it('preserves null-prototype and non-extensible fields for every measurement, JSON=' + sendContentTypeByJson, () => {
+      const flushRequestObservable = new Observable()
+      const send = jasmine.createSpy('send')
+      const batch = createBatch({
+        encoder: createIdentityEncoder(),
+        request: { send },
+        bytesLimit: 100000,
+        messageBytesLimit: 100000,
+        sendContentTypeByJson,
+        flushController: createFlushController({
+          messagesLimit: 50, bytesLimit: 100000, durationLimit: 30000,
+          pageExitObservable: new Observable(), sessionExpireObservable: new Observable(),
+          flushRequestObservable
+        })
+      })
+      const types = ['view', 'action', 'resource', 'error', 'long_task', 'logger', 'telemetry']
+      const plain = { text: '"quoted"' }
+      function makeEvent(type, nested) {
+        const fields = { nested, zero: 0, off: false, missing: null }
+        // Logs assembly flattens user fields onto the event. RUM keeps them in context.
+        return {
+          type, date: 123, service: 'a, b=c', message: '中文🙂',
+          view: { time_spent: 0 }, resource: { duration: 0 }, telemetry: { status: 'debug' },
+          ...(type === 'logger' ? fields : { context: { ...fields, service: 'shadowed' } })
+        }
+      }
+      const dict = Object.assign(Object.create(null), plain)
+      const fixed = { ...plain }
+      Object.defineProperty(fixed, 'toJSON', {
+        configurable: true,
+        enumerable: true,
+        get() { throw new Error('unexpected toJSON') }
+      })
+      Object.preventExtensions(fixed)
+      const original = Object.getOwnPropertyDescriptor(fixed, 'toJSON')
+      const mapped = types.map(type => processedMessageByDataMap(makeEvent(type, plain)))
+      const expected = sendContentTypeByJson
+        ? JSON.stringify(mapped.map(item => item.rowData))
+        : mapped.map(item => item.rowStr).join('\n')
+      try {
+        for (const nested of [dict, fixed]) {
+          types.forEach(type => batch.add(makeEvent(type, nested)))
+          flushRequestObservable.notify('duration_limit')
+          expect(send).toHaveBeenCalledTimes(1)
+          expect(send.calls.first().args[0].data).toBe(expected)
+          send.calls.reset()
+        }
+        expect(Object.getOwnPropertyDescriptor(fixed, 'toJSON')).toEqual(original)
+      } finally {
+        batch.stop()
+      }
+    })
+  })
+
+  ;['view', 'action', 'resource', 'error', 'long_task'].forEach(type => {
+    it('should serialize synthetics IDs in JSON and line protocol for ' + type, () => {
+      const processed = processedMessageByDataMap({
+        type,
+        date: 123,
+        synthetics: { test_id: 'task-1', result_id: 'run-2' },
+        session: { type: 'synthetics' },
+        context: { synthetics_test_id: 'customer-override', probe: true }
+      })
+      expect(processed.rowData.tags.synthetics_test_id).toBe('task-1')
+      expect(processed.rowData.tags.synthetics_result_id).toBe('run-2')
+      expect(processed.rowData.tags.session_type).toBe('synthetics')
+      expect(processed.rowData.fields.synthetics_test_id).toBeUndefined()
+      expect(processed.rowStr).toContain('synthetics_test_id=task-1')
+      expect(processed.rowStr).toContain('synthetics_result_id=run-2')
+      expect(processed.rowStr).not.toContain('customer-override')
+    })
+  })
+
+  it('should not serialize absent synthetics IDs on ordinary RUM events', () => {
+    const processed = processedMessageByDataMap({
+      type: 'view', date: 123, session: { type: 'user' }, view: { time_spent: 1 }
+    })
+    expect(processed.rowData.tags.synthetics_test_id).toBeUndefined()
+    expect(processed.rowData.tags.synthetics_result_id).toBeUndefined()
+    expect(processed.rowStr).not.toContain('synthetics_')
+  })
+
   it('should flush a repeatedly updated View at the original duration deadline', () => {
     jasmine.clock().install()
     try {
@@ -426,7 +524,7 @@ describe('batch', () => {
     expect(send).toHaveBeenCalledOnceWith(
       jasmine.objectContaining({
         data: jasmine.stringMatching(/^\[.*\]$/),
-        type: 'application/json;UTF-8'
+        type: 'application/json;charset=UTF-8'
       })
     )
   })
@@ -618,7 +716,7 @@ describe('batch', () => {
     expect(send).toHaveBeenCalledTimes(serializedMessages.length)
     send.calls.allArgs().forEach((args, index) => {
       const payload = args[0]
-      expect(payload.type).toBe('application/json;UTF-8')
+      expect(payload.type).toBe('application/json;charset=UTF-8')
       expect(payload.bytesCount).toBeLessThanOrEqual(bytesLimit)
       expect(JSON.parse(payload.data)).toEqual([
         JSON.parse(serializedMessages[index])
@@ -893,7 +991,7 @@ describe('batch', () => {
     expect(send).toHaveBeenCalledTimes(serializedMessages.length)
     send.calls.allArgs().forEach((args, index) => {
       const payload = args[0]
-      expect(payload.type).toBe('application/json;UTF-8')
+      expect(payload.type).toBe('application/json;charset=UTF-8')
       expect(payload.bytesCount).toBeLessThanOrEqual(bytesLimit)
       expect(JSON.parse(payload.data)).toEqual([
         JSON.parse(serializedMessages[index])

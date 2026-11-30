@@ -179,6 +179,18 @@ assert.strictEqual(
   undefined
 )
 
+const published = manifest('1.0.0', true)
+function readNpmViewResult(value) {
+  return readPublishedPackage('@scope/package', '1.0.0', () => ({
+    status: 0,
+    stdout: JSON.stringify(value)
+  }))
+}
+assert.deepStrictEqual(readNpmViewResult([published]), published)
+assert.throws(() => readNpmViewResult([]), /Expected one npm package manifest/)
+assert.throws(() => readNpmViewResult([published, published]), /Expected one npm package manifest/)
+assert.throws(() => readNpmViewResult([manifest('2.0.0', true)]), /unexpected package manifest/)
+
 let npmViewArguments
 assert.deepStrictEqual(
   readPublishedPackage('@scope/package', '1.0.0', (command, args) => {
@@ -193,6 +205,7 @@ assert.deepStrictEqual(
 )
 assert.strictEqual(npmViewArguments.command, 'npm')
 assert.ok(npmViewArguments.args.includes('@scope/package@1.0.0'))
+assert.ok(npmViewArguments.args.includes('--prefer-online'))
 assert.ok(npmViewArguments.args.includes('--fetch-retries=0'))
 assert.ok(npmViewArguments.args.includes('--fetch-timeout=10000'))
 

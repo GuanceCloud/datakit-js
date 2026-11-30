@@ -182,6 +182,37 @@ describe('preStartRum', () => {
     )
   })
 
+  it('should expose validated configuration before checking session storage', () => {
+    const onConfigurationReady = jasmine.createSpy('onConfigurationReady')
+    const doStartRum = jasmine.createSpy('doStartRum')
+    const strategy = createPreStartStrategy(
+      { onConfigurationReady },
+      jasmine.createSpy('getCommonContext'),
+      doStartRum
+    )
+
+    strategy.init(
+      createValidInitConfiguration({
+        visitorId: {
+          enabled: true,
+          header: 'x-tw-vid',
+          match: ['https://api.example.com/']
+        }
+      })
+    )
+
+    expect(onConfigurationReady).toHaveBeenCalledWith(
+      jasmine.objectContaining({
+        visitorId: {
+          enabled: true,
+          header: 'x-tw-vid',
+          match: ['https://api.example.com/'],
+          ttlHours: 24
+        }
+      })
+    )
+  })
+
   it('should initialize plugins before remote configuration and preserve manual views', () => {
     const OriginalXMLHttpRequest = window.XMLHttpRequest
     class FakeXMLHttpRequest extends EventTarget {

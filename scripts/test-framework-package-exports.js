@@ -68,9 +68,19 @@ async function main() {
     'the release peer updater should preserve or advance the WebGL host minimum'
   )
   const nextRumVersion = getNextPatchVersion(rumWebGLPackage.version)
+  if (persistedRumWebGLHostMinimum) {
+    assert.strictEqual(
+      getMinimumRumPeerVersion(rumWebGLPackage.name, nextRumVersion, persistedRumWebGLHostMinimum),
+      persistedRumWebGLHostMinimum,
+      'an existing WebGL release should retain its capable host floor'
+    )
+  }
+  // This case exercises the first release, before a capable host floor exists.
+  const firstReleasePackage = { ...rumWebGLPackage }
+  delete firstReleasePackage.browserSdkPeerMinimums
   const nextRumWebGLPackage = JSON.parse(
     updateJsonPeerDependencies(
-      JSON.stringify(rumWebGLPackage),
+      JSON.stringify(firstReleasePackage),
       nextRumVersion
     )
   )

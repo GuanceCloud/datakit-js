@@ -1,4 +1,11 @@
-import { ActionType, ResourceType, display } from '@cloudcare/browser-core'
+import {
+  ActionType,
+  ResourceType,
+  display,
+  LifeCycle,
+  LifeCycleEventType
+} from '@cloudcare/browser-core'
+import { startRumAssembly } from '../domain/assembly'
 
 describe('rumPublicApi', () => {
   let makeRumPublicApi
@@ -107,6 +114,196 @@ describe('rumPublicApi', () => {
     )
   })
 
+  it('should expose and rotate the SDK-managed Visitor ID in global context', () => {
+    var currentVisitorId = 'p11111111111111111111111111111111'
+    const visitorIdManager = {
+      getId: jasmine
+        .createSpy('getId')
+        .and.callFake(() => currentVisitorId),
+      reset: jasmine.createSpy('reset').and.callFake(() => {
+        currentVisitorId = 'p22222222222222222222222222222222'
+      }),
+      stop: jasmine.createSpy('stop')
+    }
+    const startVisitorId = jasmine
+      .createSpy('startVisitorId')
+      .and.returnValue(visitorIdManager)
+    const startRumResult = {
+      lifeCycle: {},
+      session: {},
+      viewContexts: {}
+    }
+    const startRumImpl = jasmine
+      .createSpy('startRumImpl')
+      .and.returnValue(startRumResult)
+    const recorderApi = {
+      isRecording: () => false,
+      onRumStart: jasmine.createSpy('onRumStart')
+    }
+    const rumPublicApi = makeRumPublicApi(startRumImpl, recorderApi, {
+      startVisitorId
+    })
+
+    rumPublicApi.setGlobalContextProperty('visitor_id', 'customer-value')
+    rumPublicApi.setGlobalContextProperty('plan', 'pro')
+    rumPublicApi.init(
+      createValidInitConfiguration({
+        visitorId: {
+          enabled: true,
+          header: 'x-tw-vid',
+          match: ['https://api.example.com/']
+        }
+      })
+    )
+
+    expect(startVisitorId).toHaveBeenCalled()
+    expect(rumPublicApi.getGlobalContext()).toEqual({
+      plan: 'pro',
+      visitor_id: 'p11111111111111111111111111111111'
+    })
+    const getCommonContext = startRumImpl.calls.mostRecent().args[3]
+    expect(getCommonContext().context.visitor_id).toBe(
+      'p11111111111111111111111111111111'
+    )
+    expect(getCommonContext().visitorId).toBe(currentVisitorId)
+
+    rumPublicApi.clearGlobalContext()
+    expect(rumPublicApi.getGlobalContext()).toEqual({
+      visitor_id: 'p11111111111111111111111111111111'
+    })
+
+    rumPublicApi.resetVisitorId()
+    expect(visitorIdManager.reset).toHaveBeenCalled()
+    expect(rumPublicApi.getGlobalContext().visitor_id).toBe(
+      'p22222222222222222222222222222222'
+    )
+  })
+
+  ;[false, true].forEach((enabled) => {
+    it('should clone global context only once with Visitor ID enabled=' + enabled, () => {
+      const startRumImpl = jasmine.createSpy('startRumImpl').and.returnValue({
+        lifeCycle: {}, session: {}, viewContexts: {}
+      })
+      const rumPublicApi = makeRumPublicApi(startRumImpl, {
+        isRecording: () => false,
+        onRumStart: () => {}
+      }, {
+        startVisitorId: () => ({
+          getId: () => enabled ? 'p11111111111111111111111111111111' : undefined,
+          stop: () => {}, reset: () => {}
+        })
+      })
+      rumPublicApi.setGlobalContext({ clone_probe: { nested: ['kept'] } })
+      rumPublicApi.init(createValidInitConfiguration())
+      const getCommonContext = startRumImpl.calls.mostRecent().args[3]
+      const originalHasOwn = Object.prototype.hasOwnProperty
+      let cloneTraversals = 0
+      spyOn(Object.prototype, 'hasOwnProperty').and.callFake(function (key) {
+        if (key === 'clone_probe') {
+          cloneTraversals += 1
+        }
+        return originalHasOwn.call(this, key)
+      })
+
+      const context = getCommonContext()
+      const actualTraversals = cloneTraversals
+
+      expect(actualTraversals).toBe(1)
+      expect(context.context.clone_probe).toEqual({ nested: ['kept'] })
+      expect(context.visitorId).toBe(
+        enabled ? 'p11111111111111111111111111111111' : undefined
+      )
+      context.context.clone_probe.nested.push('not shared')
+      expect(rumPublicApi.getGlobalContext().clone_probe.nested).toEqual(['kept'])
+    })
+  })
+
+  ;['before init', 'plugin onInit', 'pending remote configuration'].forEach((stage) => {
+    it('should enrich errors buffered ' + stage + ' with the SDK Visitor ID', () => {
+      const sdkVisitorId = 'p11111111111111111111111111111111'
+      const collected = jasmine.createSpy('collected')
+      const OriginalXMLHttpRequest = window.XMLHttpRequest
+      let remoteRequest
+      class RemoteConfigurationRequest extends EventTarget {
+        constructor() {
+          super()
+          remoteRequest = this
+          this.open = jasmine.createSpy('open')
+          this.send = jasmine.createSpy('send')
+        }
+      }
+      const startRumImpl = (configuration, recorder, tracker, getCommonContext) => {
+        const lifeCycle = new LifeCycle()
+        startRumAssembly(
+          configuration,
+          lifeCycle,
+          { findTrackedSession: () => ({ id: 'session-1' }) },
+          { getId: () => 'user-1' },
+          { findView: () => ({ id: 'view-1', context: { visitor_id: 'view-value' } }) },
+          { findUrl: () => ({ url: 'https://example.com/' }) },
+          { findActionId: () => undefined, findAllActionId: () => [] },
+          { get: () => ({}) },
+          getCommonContext,
+          () => {},
+          (callback) => callback({})
+        )
+        lifeCycle.subscribe(LifeCycleEventType.RUM_EVENT_COLLECTED, collected)
+        return {
+          lifeCycle, session: {}, viewContexts: {},
+          addError: (error, savedCommonContext) => {
+            lifeCycle.notify(LifeCycleEventType.RAW_RUM_EVENT_COLLECTED, {
+              startTime: 0,
+              rawRumEvent: { type: 'error', error: { message: 'bootstrap failure' } },
+              savedCommonContext,
+              customerContext: { visitor_id: 'event-value' }
+            })
+          }
+        }
+      }
+      const rumPublicApi = makeRumPublicApi(startRumImpl, {
+        isRecording: () => false, onRumStart: () => {}
+      }, {
+        startVisitorId: () => ({
+          getId: () => sdkVisitorId, stop: () => {}, reset: () => {}
+        })
+      })
+      const configuration = createValidInitConfiguration({
+        visitorId: { enabled: true, header: 'x-tw-vid', match: ['https://example.com/'] }
+      })
+      rumPublicApi.setGlobalContext({ visitor_id: 'pre-init-customer-value', phase: stage })
+      try {
+        if (stage === 'before init') {
+          rumPublicApi.addError(new Error('bootstrap failure'))
+        } else if (stage === 'plugin onInit') {
+          configuration.plugins = [{
+            name: 'bootstrap-errors',
+            onInit: ({ addError }) => addError({ error: new Error('bootstrap failure') })
+          }]
+        } else {
+          window.XMLHttpRequest = RemoteConfigurationRequest
+          configuration.remoteConfiguration = true
+        }
+        rumPublicApi.init(configuration)
+        if (stage === 'pending remote configuration') {
+          expect(collected).not.toHaveBeenCalled()
+          rumPublicApi.addError(new Error('bootstrap failure'))
+          remoteRequest.status = 200
+          remoteRequest.responseText = JSON.stringify({ content: {} })
+          remoteRequest.dispatchEvent(new Event('load'))
+        }
+
+        expect(collected).toHaveBeenCalledTimes(1)
+        expect(collected.calls.mostRecent().args[0].context).toEqual({
+          visitor_id: sdkVisitorId,
+          phase: stage
+        })
+        expect(collected.calls.mostRecent().args[0].visitorId).toBeUndefined()
+      } finally {
+        window.XMLHttpRequest = OriginalXMLHttpRequest
+      }
+    })
+  })
+
   it('should let plugins configure manual views before RUM starts', () => {
     const startRumResult = {
       addAction: jasmine.createSpy('addAction'),
@@ -163,6 +360,7 @@ describe('rumPublicApi', () => {
     rumPublicApi.init(initConfiguration)
 
     expect(plugin.onInit).toHaveBeenCalledWith({
+      onConfigurationReady: jasmine.any(Function),
       addError: jasmine.any(Function),
       publicApi: rumPublicApi,
       rum: rumPublicApi,

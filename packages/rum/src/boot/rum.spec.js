@@ -1,10 +1,13 @@
 import {
+  createIdentityEncoder,
+  stopSessionManager,
   ActionType,
   LifeCycle,
   LifeCycleEventType,
   Observable
 } from '@cloudcare/browser-core'
-import { startRumEventCollection } from './rum'
+import { makeRumRecorderApiStub } from './rumRecorderApiStub'
+import { startRum, startRumEventCollection } from './rum'
 
 describe('rum', () => {
   it('should wire view and url contexts and expose manual action collection', () => {
@@ -119,4 +122,44 @@ describe('rum', () => {
 
     expect(pageStateHistory.stop).toHaveBeenCalled()
   })
+  for (const [enabled, supported, expected] of [
+    [false, true, 'longtask'],
+    [true, true, 'long-animation-frame'],
+    [true, false, 'longtask']
+  ]) {
+    it('subscribes and disconnects ' + expected + ' with LoAF enabled=' + enabled + ', supported=' + supported, () => {
+      const observed = {}
+      const previousVersion = globalThis.__BUILD_ENV__SDK_VERSION__
+      globalThis.__BUILD_ENV__SDK_VERSION__ = 'test'
+      const previousObserver = window.PerformanceObserver
+      window.PerformanceObserver = class {
+        observe({ type }) { observed[type] = this }
+        disconnect = jasmine.createSpy('disconnect')
+      }
+      window.PerformanceObserver.supportedEntryTypes = supported ? ['long-animation-frame', 'longtask'] : ['longtask']
+      let rum
+      try {
+        const { validateAndBuildRumConfiguration } = require('../domain/configuration')
+        const configuration = validateAndBuildRumConfiguration({
+          applicationId: 'observer-test',
+          datakitUrl: location.origin,
+          sessionPersistence: 'local-storage',
+          trackViewsManually: true,
+          enableLongAnimationFrame: enabled
+        })
+        rum = startRum(configuration, makeRumRecorderApiStub(), {}, () => ({}), undefined, createIdentityEncoder)
+        expect(observed[expected]).toBeDefined()
+        expect(observed[expected === 'longtask' ? 'long-animation-frame' : 'longtask']).toBeUndefined()
+        rum.stop()
+        rum = undefined
+        expect(observed[expected].disconnect).toHaveBeenCalledTimes(1)
+      } finally {
+        if (rum) rum.stop()
+        stopSessionManager()
+        window.PerformanceObserver = previousObserver
+        globalThis.__BUILD_ENV__SDK_VERSION__ = previousVersion
+      }
+    })
+  }
+
 })

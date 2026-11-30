@@ -15,10 +15,11 @@ export function createBoundedBuffer() {
   }
 
   const drain = function (arg) {
-    buffer.forEach(function (callback) {
+    var pending = buffer
+    buffer = []
+    pending.forEach(function (callback) {
       callback(arg)
     })
-    buffer.length = 0
   }
 
   return {

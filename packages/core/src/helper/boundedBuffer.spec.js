@@ -55,4 +55,16 @@ describe('createBoundedBuffer', () => {
       expect(callback).toHaveBeenCalledTimes(1)
     )
   })
+  it('detaches pending callbacks before invoking user code', () => {
+    const buffer = createBoundedBuffer()
+    const next = jasmine.createSpy()
+    buffer.add(() => {
+      buffer.add(next)
+      throw new Error('failed callback')
+    })
+    expect(() => buffer.drain()).toThrowError('failed callback')
+    buffer.drain()
+    expect(next).toHaveBeenCalledTimes(1)
+  })
+
 })

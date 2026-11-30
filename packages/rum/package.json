@@ -1,12 +1,12 @@
 {
     "name": "@cloudcare/browser-rum",
-    "version": "3.3.13",
+    "version": "3.3.26",
     "main": "cjs/index.js",
     "module": "esm/index.js",
     "types": "types/index.d.ts",
     "dependencies": {
-        "@cloudcare/browser-core": "3.3.13",
-        "@cloudcare/browser-worker": "3.3.13"
+        "@cloudcare/browser-core": "3.3.26",
+        "@cloudcare/browser-worker": "3.3.26"
     },
     "description": "Guance Browser SDK RUM Package",
     "browserSdkCapabilities": {
@@ -16,10 +16,10 @@
         "dev": "webpack serve --open --mode=development",
         "build": "run-s build:cjs build:esm build:bundle",
         "build:cjs": "rm -rf cjs && babel --config-file ./babel.cjs.json --out-dir cjs ./src && npm run replace-build-env cjs && node ../../scripts/strip-source-map-sources-content.js cjs",
-        "build:esm": "rm -rf esm && babel --config-file ./babel.esm.json --out-dir esm ./src && npm run replace-build-env esm && node ../../scripts/strip-source-map-sources-content.js esm",
-        "build:bundle": "rm -rf bundle && webpack --mode=production && npm run check:bundle-size && npm run check:bundle-contract",
-        "check:bundle-size": "node ../../scripts/check-bundle-size.js bundle/dataflux-rum.js",
-        "check:bundle-contract": "node ../../scripts/check-bundle-property-contract.js bundle/dataflux-rum.js rum && node ../../scripts/check-rum-webgl-boundary.js bundle/dataflux-rum.js",
+        "build:esm": "rm -rf esm && babel --config-file ./babel.esm.json --out-dir esm ./src && npm run replace-build-env esm && node ../../scripts/optimize-esm.js esm && node ../../scripts/strip-source-map-sources-content.js esm",
+        "build:bundle": "rm -rf bundle && webpack --mode=production && webpack --mode=production --env domOnly && npm run check:bundle-size && npm run check:bundle-contract",
+        "check:bundle-size": "node ../../scripts/check-bundle-size.js bundle/dataflux-rum.js && node ../../scripts/check-bundle-size.js bundle/dataflux-rum-dom.js dom",
+        "check:bundle-contract": "node ../../scripts/check-bundle-property-contract.js bundle/dataflux-rum.js rum && node ../../scripts/check-bundle-property-contract.js bundle/dataflux-rum-dom.js rum && node ../../scripts/check-rum-webgl-boundary.js bundle/dataflux-rum.js",
         "replace-build-env": "node ../../scripts/replace-build-env.js",
         "publish:oss:current": "npm run build:bundle && node ./scripts/publish-oss.js current",
         "publish:oss:lts": "npm run build:bundle && node ./scripts/publish-oss.js lts",

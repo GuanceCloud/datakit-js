@@ -9,7 +9,8 @@ import {
   displayAlreadyInitializedError,
   assign,
   createCustomerDataTrackerManager,
-  deepClone
+  deepClone,
+  sanitize
 } from '@cloudcare/browser-core'
 import { Logger } from '../domain/logger'
 import { buildCommonContext } from '../domain/contexts/commonContext'

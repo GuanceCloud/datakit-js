@@ -5,7 +5,6 @@ import {
   getCssRulesString,
   MAX_SERIALIZED_CANVAS_REGISTRY_SIZE,
   MAX_SERIALIZED_NODE_ANCESTOR_DEPTH,
-  STYLESHEET_SERIALIZATION_MAX_CHARACTER_COUNT,
   STYLESHEET_SERIALIZATION_MAX_RULE_COUNT,
   STYLESHEET_SERIALIZATION_MAX_SNAPSHOT_BYTES,
   createStyleSheetsSerializerTask,
@@ -231,7 +230,7 @@ describe('replay/record/serializationUtils', () => {
     expect(task.isMaxApproxBytesReached).toBeFalse()
   })
 
-  it('should discard a partial CSSOM result when it exceeds the active time budget', () => {
+  it('should retain every CSSOM rule after the former per-sheet deadline', () => {
     const rules = Array.from({ length: 96 }, (_, index) => ({
       cssText: `.rule-${index} { color: red; }`
     }))
@@ -242,14 +241,12 @@ describe('replay/record/serializationUtils', () => {
       cssRules: rules
     })
 
-    expect(cssText).toBeNull()
-    expect(nowSpy).toHaveBeenCalled()
+    expect(cssText).toBe(rules.map((rule) => rule.cssText).join(''))
+    expect(nowSpy).not.toHaveBeenCalled()
   })
 
-  it('should discard CSSOM inlining that exceeds character or rule limits', () => {
-    const oversizedCssText = 'x'.repeat(
-      STYLESHEET_SERIALIZATION_MAX_CHARACTER_COUNT + 1
-    )
+  it('should retain CSSOM inlining above the former character and rule limits', () => {
+    const oversizedCssText = '.large { --payload: ' + 'x'.repeat(799000) + '; }'
     const tooManyRules = Array.from(
       { length: STYLESHEET_SERIALIZATION_MAX_RULE_COUNT + 1 },
       () => ({ cssText: 'a{}' })
@@ -260,13 +257,43 @@ describe('replay/record/serializationUtils', () => {
         href: 'https://example.com/oversized.css',
         cssRules: [{ cssText: oversizedCssText }]
       })
-    ).toBeNull()
+    ).toBe(oversizedCssText)
     expect(
       getCssRulesString({
         href: 'https://example.com/too-many-rules.css',
         cssRules: tooManyRules
       })
-    ).toBeNull()
+    ).toBe(tooManyRules.map((rule) => rule.cssText).join(''))
+  })
+
+  it('should discard the whole stylesheet when it cannot fit the caller snapshot capacity', () => {
+    const rules = [{ cssText: 'a{}' }, { cssText: 'b{}'.repeat(100) }]
+    const tail = jasmine.createSpy('tail').and.returnValue('c{}')
+    rules.push({ get cssText() { return tail() } })
+
+    expect(getCssRulesString({ cssRules: rules }, 100)).toBeNull()
+    expect(tail).not.toHaveBeenCalled()
+  })
+
+  it('should include URL expansion and compatibility patches in the caller capacity', () => {
+    const sheet = {
+      href: 'https://example.com/assets/app.css',
+      cssRules: [{ cssText: 'a{background:url(x)}' }]
+    }
+    const normalized = getCssRulesString(sheet)
+    expect(getCssRulesString(sheet, normalized.length)).toBe(normalized)
+    expect(getCssRulesString(sheet, normalized.length - 1)).toBeNull()
+
+    const patchedSheet = { cssRules: [{ cssText: 'a{background-clip: text;}' }] }
+    const patched = getCssRulesString(patchedSheet)
+    expect(getCssRulesString(patchedSheet, patched.length)).toBe(patched)
+    expect(getCssRulesString(patchedSheet, patched.length - 1)).toBeNull()
+  })
+
+  it('should terminate cyclic imports without losing the remaining CSS rules', () => {
+    const sheet = { cssRules: [] }
+    sheet.cssRules.push({ styleSheet: sheet }, { cssText: 'a{}' })
+    expect(getCssRulesString(sheet)).toBe('a{}')
   })
 
   it('should convert relative urls and srcset entries against the document', () => {

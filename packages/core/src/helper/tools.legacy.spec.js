@@ -2,6 +2,7 @@ import {
   autoExeQueue,
   base64Encode,
   getQueryParamsFromUrl,
+  getUrlParts,
   getStatusGroup,
   getURLSearchParams,
   isJSONString,
@@ -66,6 +67,28 @@ describe('tools legacy helpers', () => {
     expect(parsed.getUrl()).toBe('https://example.com:8080/path?a=1')
   })
 
+  it('reads the same URL fields as the mutable parser and keeps each result independent', () => {
+    for (const url of [
+      undefined, 'https://example.com', 'https://user:pass@example.com:8080/a%2Fb?q=x#hash',
+      'http://example.com/路?q=🙂', 'data:text/plain,abc', 'blob:https://example.com/id'
+    ]) {
+      expect(getUrlParts(url)).toEqual(urlParse(url).getParse())
+    }
+    const url = 'https://example.com/path?q=one'
+    const first = getUrlParts(url)
+    const editor = urlParse(url)
+    const live = editor.getParse()
+    editor.setUrl('https://other.example:8080/changed')
+    expect(first.QueryString).toBe('q=one')
+    expect(live.QueryString).toBe('')
+    expect(editor.getParse()).toBe(live)
+    expect(getUrlParts(url)).not.toBe(first)
+    for (const invalid of ['', '/relative']) {
+      expect(() => getUrlParts(invalid)).toThrow('DPURLParser::_parse -> Invalid URL')
+      expect(() => urlParse(invalid)).toThrow('DPURLParser::_parse -> Invalid URL')
+    }
+  })
+
   it('should parse search params from query strings and urls', () => {
     expect(getURLSearchParams('?a=1&b=hello%20world')).toEqual({
       a: '1',
@@ -75,6 +98,12 @@ describe('tools legacy helpers', () => {
       a: '1',
       b: '2'
     })
+  })
+
+  it('preserves later question marks and malformed components without putting fragments in resource queries', () => {
+    expect(getQueryParamsFromUrl('https://example.org/api?q=a?b&bad=%ZZ&good=%2F#part?x=1'))
+      .toEqual({ q: 'a?b', bad: '%ZZ', good: '/' })
+    expect(getQueryParamsFromUrl('https://example.org/api#part?x=1')).toEqual({})
   })
 
   it('should support string splicing and status groups', () => {

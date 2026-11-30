@@ -41,7 +41,14 @@ describe('replay/record/canvasWebGLPluginHost', () => {
     )
 
     expect(createRuntime).toHaveBeenCalledTimes(1)
-    expect(createRuntime.calls.first().args[0]).toBe(configuration)
+    const addonConfiguration = createRuntime.calls.first().args[0]
+    const canvas = document.createElement('canvas')
+    configuration.defaultPrivacyLevel = 'mask'
+    expect(addonConfiguration.shouldRecordCanvas(canvas)).toBeFalse()
+    canvas.className = 'gc-privacy-allow'
+    expect(addonConfiguration.shouldRecordCanvas(canvas)).toBeTrue()
+    configuration.shouldMaskNode = node => node === canvas
+    expect(addonConfiguration.shouldRecordCanvas(canvas)).toBeFalse()
     expect(createRuntime.calls.first().args[1]).toBe(baseEncodeBridge)
     expect(createRuntime.calls.first().args[2]).toEqual(
       jasmine.any(Function)

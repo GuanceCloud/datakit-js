@@ -23,6 +23,8 @@ import {
 } from './serialize'
 import { STYLESHEET_SERIALIZATION_MAX_SNAPSHOT_BYTES } from './serializationUtils'
 
+const FORMER_FULL_SNAPSHOT_LIMIT = 4 * 1024 * 1024 - 64 * 1024
+
 describe('replay/record/serialize', () => {
   let originalStyleSheetsDescriptor
 
@@ -36,6 +38,8 @@ describe('replay/record/serialize', () => {
   afterEach(() => {
     if (originalStyleSheetsDescriptor) {
       Object.defineProperty(document, 'styleSheets', originalStyleSheetsDescriptor)
+    } else {
+      delete document.styleSheets
     }
   })
 
@@ -144,7 +148,7 @@ describe('replay/record/serialize', () => {
 
   it('should sanitize long data urls', () => {
     const image = document.createElement('img')
-    image.setAttribute('src', 'data:text/plain,' + 'a'.repeat(24050))
+    image.setAttribute('src', ' \tdata:text/plain,' + 'a'.repeat(24050))
 
     expect(
       serializeAttribute(image, NodePrivacyLevel.ALLOW, 'src', {})
@@ -1129,7 +1133,7 @@ describe('replay/record/serialize', () => {
     )
   })
 
-  it('should keep the href fallback for an incomplete linked stylesheet', () => {
+  it('should retain complete linked CSS above the former snapshot capacity', () => {
     const link = document.createElement('link')
     link.href = 'https://example.com/large.css'
     Object.defineProperty(document, 'styleSheets', {
@@ -1139,7 +1143,7 @@ describe('replay/record/serialize', () => {
           href: 'https://example.com/large.css',
           cssRules: [
             { cssText: 'body { color: red; }' },
-            { cssText: 'x'.repeat(SERIALIZATION_MAX_STRING_LENGTH) }
+            { cssText: 'x'.repeat(FORMER_FULL_SNAPSHOT_LIMIT / 2) }
           ]
         }
       ]
@@ -1160,7 +1164,9 @@ describe('replay/record/serialize', () => {
     expect(serializedNode.attributes.href).toBe(
       'https://example.com/large.css'
     )
-    expect(serializedNode.attributes._cssText).toBeUndefined()
+    expect(serializedNode.attributes._cssText).toBe(
+      'body { color: red; }' + 'x'.repeat(FORMER_FULL_SNAPSHOT_LIMIT / 2)
+    )
   })
 
   it('should serialize css text from style element sheets', () => {
@@ -1213,7 +1219,7 @@ describe('replay/record/serialize', () => {
     expect(serializedNode.attributes._cssText).toBe(cssText)
   })
 
-  it('should degrade an oversized style without failing the full serializer task', () => {
+  it('should retain inline CSS above the ordinary string limit without a truncated text fallback', () => {
     const style = document.createElement('style')
     const cssText = 'x'.repeat(SERIALIZATION_MAX_STRING_LENGTH + 1)
     style.textContent = cssText
@@ -1237,29 +1243,17 @@ describe('replay/record/serialize', () => {
     })
 
     expect(serializedNode).not.toBeNull()
-    expect(serializedNode.attributes._cssText).toBeUndefined()
-    expect(serializedNode.childNodes).toEqual([
-      jasmine.objectContaining({
-        type: NodeType.Text,
-        textContent: jasmine.any(String)
-      })
-    ])
-    expect(serializedNode.childNodes[0].textContent.length).toBe(
-      SERIALIZATION_MAX_NODE_SOURCE_LENGTH
-    )
-    expect(serializedNode.childNodes[0].textContent.endsWith('…')).toBeTrue()
+    expect(serializedNode.attributes._cssText).toBe(cssText)
+    expect(serializedNode.childNodes).toEqual([])
   })
 
-  it('should retain inline style text when CSSOM serialization is incomplete', () => {
+  it('should retain inline style text when CSSOM cannot be read', () => {
     const style = document.createElement('style')
     style.textContent = 'body { color: green; }'
     Object.defineProperty(style, 'sheet', {
       configurable: true,
       value: {
-        cssRules: [
-          { cssText: 'body { color: red; }' },
-          { cssText: 'x'.repeat(SERIALIZATION_MAX_STRING_LENGTH) }
-        ]
+        get cssRules() { throw new Error('inaccessible stylesheet') }
       }
     })
 
@@ -1282,6 +1276,75 @@ describe('replay/record/serialize', () => {
         textContent: 'body { color: green; }'
       })
     ])
+  })
+
+  ;[NodePrivacyLevel.ALLOW, NodePrivacyLevel.MASK, NodePrivacyLevel.MASK_USER_INPUT].forEach((privacy) => {
+    ;['link', 'style'].forEach((tagName) => {
+      it(`should retain large ${tagName} CSS across full snapshot watermarks in ${privacy} mode`, () => {
+        const node = document.createElement(tagName)
+        const cssText = '.large { --payload: ' + 'x'.repeat(799000) + '; }'
+        const sheet = { href: 'https://example.com/large.css', cssRules: [{ cssText }] }
+        if (tagName === 'link') {
+          node.href = sheet.href
+          Object.defineProperty(document, 'styleSheets', { configurable: true, value: [sheet] })
+        } else {
+          Object.defineProperty(node, 'sheet', { value: sheet })
+        }
+        const task = createMutationSerializerTask(node, {
+          configuration: {},
+          parentNodePrivacyLevel: privacy,
+          serializationContext: { status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT }
+        })
+
+        expect(task.advance(Infinity, 100, SERIALIZATION_MAX_APPROX_BYTES)).toBeFalse()
+        expect(task.isMaxApproxBytesReached).toBeTrue()
+        expect(task.approxBytes).toBeGreaterThan(cssText.length * 2)
+        expect(task.advance(Infinity, 100, FORMER_FULL_SNAPSHOT_LIMIT)).toBeTrue()
+        expect(task.serializedNode.attributes._cssText).toBe(cssText)
+        expect(task.serializedNode.childNodes).toEqual([])
+      })
+    })
+  })
+
+  it('should yield on escaped CSS and resume without truncating it', () => {
+    const node = document.createElement('style')
+    // Under the allocation ceiling in characters, but over it after escaping.
+    const cssText = '"\\\n'.repeat(150000)
+    Object.defineProperty(node, 'sheet', { value: { cssRules: [{ cssText }] } })
+    const task = createMutationSerializerTask(node, {
+      configuration: {},
+      parentNodePrivacyLevel: NodePrivacyLevel.ALLOW,
+      serializationContext: { status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT }
+    })
+
+    expect(task.advance(Infinity, 100, FORMER_FULL_SNAPSHOT_LIMIT)).toBeFalse()
+    expect(task.approxBytes).toBeGreaterThan(FORMER_FULL_SNAPSHOT_LIMIT)
+    expect(task.isComplete).toBeFalse()
+    expect(task.advance(Infinity, 100, task.approxBytes + SERIALIZATION_MAX_APPROX_BYTES)).toBeTrue()
+    expect(task.serializedNode.attributes._cssText).toBe(cssText)
+  })
+
+  it('should resume a complete snapshot above the former combined DOM and CSS cap', () => {
+    const root = document.createElement('div')
+    for (let index = 0; index < 3; index += 1) {
+      const node = document.createElement('style')
+      Object.defineProperty(node, 'sheet', { value: { cssRules: [{ cssText: 'x'.repeat(799000) }] } })
+      root.appendChild(node)
+    }
+    const task = createMutationSerializerTask(root, {
+      configuration: {},
+      parentNodePrivacyLevel: NodePrivacyLevel.ALLOW,
+      serializationContext: { status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT }
+    })
+
+    expect(task.advance(Infinity, 100, FORMER_FULL_SNAPSHOT_LIMIT)).toBeFalse()
+    expect(task.isMaxApproxBytesReached).toBeTrue()
+    expect(task.isComplete).toBeFalse()
+    expect(task.advance(Infinity, 100, task.approxBytes + SERIALIZATION_MAX_APPROX_BYTES)).toBeTrue()
+    expect(task.serializedNode.childNodes.length).toBe(3)
+    task.serializedNode.childNodes.forEach((node) => {
+      expect(node.attributes._cssText).toBe('x'.repeat(799000))
+    })
   })
 
   it('should serialize media playback state for video elements', () => {
@@ -1395,84 +1458,45 @@ describe('replay/record/serialize', () => {
     expect(serializedNode.attributes.checked).toBeUndefined()
   })
 
-  it('should preserve submit input values in mask-user-input mode', () => {
-    const submit = document.createElement('input')
-    submit.type = 'submit'
-    submit.value = 'Send form'
-
-    const serializedNode = serializeElementNode(submit, {
-      configuration: {},
-      parentNodePrivacyLevel: NodePrivacyLevel.MASK_USER_INPUT,
-      serializationContext: {
-        status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT,
-        elementsScrollPositions: new Map(),
-        shadowRootsController: {
-          addShadowRoot: jasmine.createSpy('addShadowRoot')
+  it('masks private form values and preserves button labels in mask-user-input mode', () => {
+    for (const [level, customMask] of [['mask', false], ['mask-user-input', false], ['allow', true]]) {
+      for (const control of ['input', 'textarea', 'select', 'option', 'button', 'submit', 'reset', 'color', 'range']) {
+        const isInputType = ['button', 'submit', 'reset', 'color', 'range'].includes(control)
+        const isExempt = ['button', 'submit', 'reset', 'color'].includes(control)
+        const element = document.createElement(isInputType ? 'input' : control)
+        if (isInputType) element.type = control
+        const initialValue = control === 'color' ? '#abcdef' : '42'
+        element.setAttribute('value', initialValue)
+        const options = {
+          configuration: { shouldMaskNode: node => customMask && node === element },
+          parentNodePrivacyLevel: level,
+          serializationContext: {
+            status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT,
+            elementsScrollPositions: new Map()
+          }
         }
+        const value = serializeElementNode(element, options).attributes.value
+        const expected = isExempt && level === 'mask-user-input' && !customMask
+          ? initialValue
+          : control === 'option' || !element.value
+            ? undefined
+            : CENSORED_STRING_MARK
+        expect(value).toBe(expected)
       }
-    })
-
-    expect(serializedNode.attributes.value).toBe('Send form')
+    }
   })
 
-  it('should preserve range input values in mask-user-input mode', () => {
-    const range = document.createElement('input')
-    range.type = 'range'
-    range.value = '42'
-
-    const serializedNode = serializeElementNode(range, {
+  it('preserves a form whose named control shadows tagName', () => {
+    const form = document.createElement('form')
+    form.append('Tag name ')
+    form.appendChild(document.createElement('input')).name = 'tagName'
+    const node = serializeNodeWithId(form, {
       configuration: {},
       parentNodePrivacyLevel: NodePrivacyLevel.MASK_USER_INPUT,
-      serializationContext: {
-        status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT,
-        elementsScrollPositions: new Map(),
-        shadowRootsController: {
-          addShadowRoot: jasmine.createSpy('addShadowRoot')
-        }
-      }
+      serializationContext: { status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT, elementsScrollPositions: new Map() }
     })
-
-    expect(serializedNode.attributes.value).toBe('42')
-  })
-
-  it('should preserve button input values in mask-user-input mode', () => {
-    const button = document.createElement('input')
-    button.type = 'button'
-    button.value = 'Open panel'
-
-    const serializedNode = serializeElementNode(button, {
-      configuration: {},
-      parentNodePrivacyLevel: NodePrivacyLevel.MASK_USER_INPUT,
-      serializationContext: {
-        status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT,
-        elementsScrollPositions: new Map(),
-        shadowRootsController: {
-          addShadowRoot: jasmine.createSpy('addShadowRoot')
-        }
-      }
-    })
-
-    expect(serializedNode.attributes.value).toBe('Open panel')
-  })
-
-  it('should preserve reset input values in mask-user-input mode', () => {
-    const reset = document.createElement('input')
-    reset.type = 'reset'
-    reset.value = 'Reset form'
-
-    const serializedNode = serializeElementNode(reset, {
-      configuration: {},
-      parentNodePrivacyLevel: NodePrivacyLevel.MASK_USER_INPUT,
-      serializationContext: {
-        status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT,
-        elementsScrollPositions: new Map(),
-        shadowRootsController: {
-          addShadowRoot: jasmine.createSpy('addShadowRoot')
-        }
-      }
-    })
-
-    expect(serializedNode.attributes.value).toBe('Reset form')
+    expect(node.tagName).toBe('form')
+    expect(node.childNodes[0].textContent).toBe('Tag name ')
   })
 
   it('should mask select values in mask-user-input mode', () => {
@@ -1540,25 +1564,62 @@ describe('replay/record/serialize', () => {
     expect(serializedNode.attributes.value).toBe('beijing')
   })
 
-  it('should preserve option values but omit selected state in mask-user-input mode', () => {
-    const option = document.createElement('option')
-    option.value = 'secret-option'
-    option.selected = true
-
-    const serializedNode = serializeElementNode(option, {
+  it('protects a private selected option when reading the value of an allowed select', () => {
+    const select = document.createElement('select')
+    const option = select.appendChild(document.createElement('option'))
+    option.value = 'private-option'
+    const options = {
       configuration: {},
-      parentNodePrivacyLevel: NodePrivacyLevel.MASK_USER_INPUT,
+      parentNodePrivacyLevel: NodePrivacyLevel.ALLOW,
       serializationContext: {
         status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT,
-        elementsScrollPositions: new Map(),
-        shadowRootsController: {
-          addShadowRoot: jasmine.createSpy('addShadowRoot')
+        elementsScrollPositions: new Map()
+      }
+    }
+    option.classList.add('gc-privacy-mask')
+    expect(serializeElementNode(select, options).attributes.value).toBe(CENSORED_STRING_MARK)
+    option.className = ''
+    options.configuration.shouldMaskNode = node => node === option
+    expect(serializeElementNode(select, options).attributes.value).toBe(CENSORED_STRING_MARK)
+  })
+
+  it('applies the same selection privacy to an XHTML option', () => {
+    const doc = new DOMParser().parseFromString(
+      '<select xmlns="http://www.w3.org/1999/xhtml"><option selected="">Blue</option></select>',
+      'application/xhtml+xml'
+    )
+    const option = doc.documentElement.firstElementChild
+    expect(option.tagName).toBe('option')
+    expect(serializeAttribute(option, NodePrivacyLevel.MASK, 'selected', {})).toBeUndefined()
+    expect(serializeAttribute(option, NodePrivacyLevel.ALLOW, 'selected', {})).toBe('')
+  })
+
+  it('serializes live option selection only when the option is unmasked', () => {
+    const option = document.createElement('option')
+    option.value = 'blue'
+    option.defaultSelected = true
+    for (const [level, maskOption, expected] of [
+      [NodePrivacyLevel.MASK_USER_INPUT, false, undefined],
+      [NodePrivacyLevel.MASK, false, undefined],
+      [NodePrivacyLevel.ALLOW, true, undefined],
+      [NodePrivacyLevel.ALLOW, false, true]
+    ]) {
+      const options = {
+        configuration: { shouldMaskNode: () => maskOption },
+        parentNodePrivacyLevel: level,
+        serializationContext: {
+          status: SerializationContextStatus.INITIAL_FULL_SNAPSHOT,
+          elementsScrollPositions: new Map()
         }
       }
-    })
-
-    expect(serializedNode.attributes.value).toBe('secret-option')
-    expect(serializedNode.attributes.selected).toBeUndefined()
+      option.selected = true
+      const attrs = serializeElementNode(option, options).attributes
+      expect(attrs.value).toBe(expected ? 'blue' : undefined)
+      expect(attrs.selected).toBe(expected)
+      option.selected = false
+      expect(option.hasAttribute('selected')).toBeTrue()
+      expect(serializeElementNode(option, options).attributes.selected).toBeUndefined()
+    }
   })
 
   it('should serialize false checked state for unchecked radio inputs', () => {
@@ -1920,4 +1981,18 @@ describe('replay/record/serialize', () => {
 
     expect(serializedNode.tagName).toBe('div')
   })
+  it('serializes only the live input value after a prefilled field is cleared', () => {
+    const input = document.createElement('input')
+    input.defaultValue = 'prefilled'
+    input.value = ''
+    for (const level of [NodePrivacyLevel.ALLOW, NodePrivacyLevel.MASK_USER_INPUT, NodePrivacyLevel.MASK]) {
+      const result = serializeElementNode(input, {
+        configuration: {},
+        parentNodePrivacyLevel: level,
+        serializationContext: { elementsScrollPositions: new Map() }
+      })
+      expect(result.attributes.value).toBeUndefined()
+    }
+  })
+
 })

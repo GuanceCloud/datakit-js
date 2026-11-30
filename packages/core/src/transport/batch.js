@@ -24,106 +24,72 @@ import { jsonStringify } from '../helper/serialisation/jsonStringify'
 // eslint-disable-next-line no-control-regex
 var CUSTOM_KEYS = 'custom_keys'
 export var MAX_PENDING_RAW_JOURNAL_BYTES_COUNT = 4 * 1024 * 1024
-export var processedMessageByDataMap = function (message) {
-  if (!message || !message.type)
-    return {
-      rowStr: '',
-      rowData: undefined
+// The public mapper exposes both representations. A transport only builds the
+// representation it sends. Keep field filtering and ordering shared.
+export function processedMessageByDataMap(message) {
+  return mapMessage(message, true, true)
+}
+
+function mapMessage(message, asJson, asLine) {
+  if (!message || !message.type) return { rowStr: '', rowData: undefined }
+  var row = asJson ? { tags: {}, fields: {} } : undefined
+  var rowStr = ''
+  var hasFields = false
+  each(dataMap, function (schema, measurement) {
+    if (schema.type !== message.type) return
+
+    if (row) row.measurement = measurement
+    var tags = asLine ? [] : undefined
+    var fields = asLine ? [] : undefined
+    var reserved = ['date', 'type', CUSTOM_KEYS]
+
+    function addField(key, value) {
+      if (value === undefined || value === null) return
+      hasFields = true
+      if (row) row.fields[key] = escapeJsonValue(value)
+      if (fields) fields.push(escapeRowData(key) + '=' + escapeRowField(value))
     }
 
-  var rowData = { tags: {}, fields: {} }
-  var hasFileds = false
-  var rowStr = ''
-  each(dataMap, function (value, key) {
-    if (value.type === message.type) {
-      rowStr += key + ','
-      rowData.measurement = key
-      var tagsStr = []
-      var tags = extend({}, commonTags, value.tags)
-      var filterFileds = ['date', 'type', CUSTOM_KEYS]
-      each(tags, function (value_path, _key) {
-        var _value = findByPath(message, value_path)
-        filterFileds.push(_key)
-        if (_value || isNumber(_value)) {
-          rowData.tags[_key] = escapeJsonValue(_value, true)
-          tagsStr.push(escapeRowData(_key) + '=' + escapeRowData(_value))
+    each(extend({}, commonTags, schema.tags), function (path, key) {
+      reserved.push(key)
+      var value = findByPath(message, path)
+      if (value || isNumber(value)) {
+        if (row) row.tags[key] = escapeJsonValue(value, true)
+        if (tags) tags.push(escapeRowData(key) + '=' + escapeRowData(value))
+      }
+    })
+    each(extend({}, commonFields, schema.fields), function (definition, key) {
+      var path = isArray(definition) && definition.length === 2 ? definition[1] : definition
+      if (isString(path)) {
+        reserved.push(key)
+        addField(key, findByPath(message, path))
+      }
+    })
+    if (message.context && isObject(message.context)) {
+      var customKeys = []
+      each(message.context, function (value, key) {
+        if (reserved.indexOf(key) !== -1) return
+        reserved.push(key)
+        if (value !== undefined && value !== null) {
+          customKeys.push(key)
+          addField(key, value)
         }
       })
-
-      var fieldsStr = []
-      var fields = extend({}, commonFields, value.fields)
-      each(fields, function (_value, _key) {
-        if (isArray(_value) && _value.length === 2) {
-          var value_path = _value[1]
-          var _valueData = findByPath(message, value_path)
-          filterFileds.push(_key)
-          if (_valueData !== undefined && _valueData !== null) {
-            rowData.fields[_key] = escapeJsonValue(_valueData)
-            fieldsStr.push(
-              escapeRowData(_key) + '=' + escapeRowField(_valueData)
-            )
-          }
-        } else if (isString(_value)) {
-          var _valueData = findByPath(message, _value)
-          filterFileds.push(_key)
-          if (_valueData !== undefined && _valueData !== null) {
-            rowData.fields[_key] = escapeJsonValue(_valueData)
-            fieldsStr.push(
-              escapeRowData(_key) + '=' + escapeRowField(_valueData)
-            )
-          }
-        }
+      if (customKeys.length) addField(CUSTOM_KEYS, customKeys)
+    }
+    if (message.type === RumEventType.LOGGER) {
+      each(message, function (value, key) {
+        if (reserved.indexOf(key) === -1) addField(key, value)
       })
-      if (
-        message.context &&
-        isObject(message.context) &&
-        !isEmptyObject(message.context)
-      ) {
-        var _tagKeys = []
-        each(message.context, function (_value, _key) {
-          if (filterFileds.indexOf(_key) > -1) return
-          filterFileds.push(_key)
-          if (_value !== undefined && _value !== null) {
-            _tagKeys.push(_key)
-            rowData.fields[_key] = escapeJsonValue(_value)
-            fieldsStr.push(escapeRowData(_key) + '=' + escapeRowField(_value))
-          }
-        })
-        if (_tagKeys.length) {
-          rowData.fields[CUSTOM_KEYS] = escapeJsonValue(_tagKeys)
-          fieldsStr.push(
-            escapeRowData(CUSTOM_KEYS) + '=' + escapeRowField(_tagKeys)
-          )
-        }
-      }
-      if (message.type === RumEventType.LOGGER) {
-        each(message, function (value, key) {
-          if (
-            filterFileds.indexOf(key) === -1 &&
-            value !== undefined &&
-            value !== null
-          ) {
-            rowData.fields[key] = escapeJsonValue(value)
-            fieldsStr.push(escapeRowData(key) + '=' + escapeRowField(value))
-          }
-        })
-      }
-      if (tagsStr.length) {
-        rowStr += tagsStr.join(',')
-      }
-      if (fieldsStr.length) {
-        rowStr += ' '
-        rowStr += fieldsStr.join(',')
-        hasFileds = true
-      }
-      rowStr = rowStr + ' ' + message.date
-      rowData.time = message.date
+    }
+    if (row) row.time = message.date
+    if (fields) {
+      rowStr += measurement + ',' + tags.join(',')
+      if (fields.length) rowStr += ' ' + fields.join(',')
+      rowStr += ' ' + message.date
     }
   })
-  return {
-    rowStr: hasFileds ? rowStr : '',
-    rowData: hasFileds ? rowData : undefined
-  }
+  return { rowStr: hasFields ? rowStr : '', rowData: hasFields ? row : undefined }
 }
 
 export function createBatch(options) {
@@ -248,15 +214,8 @@ export function createBatch(options) {
     )
   }
   function process(message) {
-    var processedMessage = ''
-    if (sendContentTypeByJson) {
-      processedMessage = jsonStringify(
-        processedMessageByDataMap(message).rowData
-      )
-    } else {
-      processedMessage = processedMessageByDataMap(message).rowStr
-    }
-    return processedMessage
+    var mapped = mapMessage(message, sendContentTypeByJson, !sendContentTypeByJson)
+    return sendContentTypeByJson ? jsonStringify(mapped.rowData) : mapped.rowStr
   }
   function addOrUpdate(message, key) {
     const serializedMessage = process(message)
@@ -563,7 +522,7 @@ function sendMessagesBuffer(
   }
   send({
     data: data,
-    type: sendContentTypeByJson ? 'application/json;UTF-8' : undefined,
+    type: sendContentTypeByJson ? 'application/json;charset=UTF-8' : undefined,
     bytesCount: messagesBytesCount
   })
 }
@@ -586,7 +545,7 @@ function formatPayloadFromEncoder(encoderResult, sendContentTypeByJson) {
 
   return {
     data: data,
-    type: sendContentTypeByJson ? 'application/json;UTF-8' : undefined,
+    type: sendContentTypeByJson ? 'application/json;charset=UTF-8' : undefined,
     bytesCount: encoderResult.outputBytesCount,
     encoding: encoderResult.encoding
   }

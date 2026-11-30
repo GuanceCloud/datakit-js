@@ -1,4 +1,5 @@
 import {
+  getReplayCanvasRecordingDecision,
   isWebGLReplayCanvas,
   markReplayInternalCanvas
 } from './canvasContext'
@@ -20,9 +21,11 @@ export function createSessionReplayWebGLRuntime(
   }
 
   try {
+    var webGLConfiguration = Object.create(configuration)
+    webGLConfiguration.shouldRecordCanvas = canvas => getReplayCanvasRecordingDecision(configuration, canvas)
     return (
       createRuntime(
-        configuration,
+        webGLConfiguration,
         baseEncodeBridge,
         markReplayInternalCanvas,
         report

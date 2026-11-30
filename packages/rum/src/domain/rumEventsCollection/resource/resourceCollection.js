@@ -1,10 +1,11 @@
 import {
+  assign,
   getStatusGroup,
   UUID,
   extend,
   extend2Lev,
   relativeToClocks,
-  urlParse,
+  getUrlParts,
   getQueryParamsFromUrl,
   replaceNumberCharByPath,
   RequestType,
@@ -15,6 +16,8 @@ import {
   createTaskQueue,
   addTelemetryError
 } from '@cloudcare/browser-core'
+import { getResourceTrackerIdFromHeaders } from './resourceTrackerManager'
+import { createFetchTimingRegistry } from './fetchTimingRegistry'
 import { createRequestResourceEntryMatcher } from './matchRequestResourceEntry'
 import {
   computePerformanceResourceDetails,
@@ -23,7 +26,6 @@ import {
   computeResourceEntrySize,
   isResourceEntryRequestType,
   isResourceUrlLimit,
-  isLongDataUrl,
   sanitizeDataUrl,
   computeResourceEntryDeliveryType,
   computeResourceEntryProtocol
@@ -40,7 +42,8 @@ export function startResourceCollection(
   pageStateHistory,
   taskQueue,
   retrieveInitialDocumentResourceTimingImpl,
-  resourceTrackerManager
+  resourceTrackerManager,
+  excludeDocumentQuery
 ) {
   if (taskQueue === undefined) {
     taskQueue = createTaskQueue()
@@ -68,11 +71,30 @@ export function startResourceCollection(
       }
     }
   )
-  lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, function (request) {
-    handleResource(function () {
-      return processRequest(request, pageStateHistory, requestResourceEntryMatcher)
-    })
+  const observesFetchTiming = window.PerformanceObserver && (
+    !PerformanceObserver.supportedEntryTypes || PerformanceObserver.supportedEntryTypes.includes('resource')
+  )
+  const canMatchFetch = observesFetchTiming || window.performance?.getEntriesByName
+  const fetchTimings = createFetchTimingRegistry((request, entry) => {
+    publishResource(() => processRequest(request, pageStateHistory, entry))
   })
+  const started = lifeCycle.subscribe(LifeCycleEventType.REQUEST_STARTED, request => {
+    if (request.type === RequestType.FETCH && canMatchFetch) fetchTimings.start(request)
+  })
+  const completed = lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, request => {
+    if (request.type === RequestType.FETCH) {
+      fetchTimings.complete(request)
+      if (!observesFetchTiming && canMatchFetch) {
+        const id = request.requestIndex
+        taskQueue.push(() => fetchTimings.lookup(id))
+      }
+    } else {
+      handleResource(() => processRequest(request, pageStateHistory,
+        requestResourceEntryMatcher.matchRequestResourceEntry(request)))
+    }
+  })
+  const exiting = lifeCycle.subscribe(LifeCycleEventType.PAGE_EXITED, fetchTimings.flush)
+  const sessionExpired = lifeCycle.subscribe(LifeCycleEventType.SESSION_EXPIRED, fetchTimings.flush)
   var performanceResourceSubscription = createPerformanceObservable(
     configuration,
     {
@@ -81,7 +103,9 @@ export function startResourceCollection(
     }
   ).subscribe(function (entries) {
     var loop = function (entry) {
-      if (
+      if (entry.initiatorType === 'fetch') {
+        fetchTimings.observe(entry)
+      } else if (
         !isResourceEntryRequestType(entry) &&
         !isResourceUrlLimit(entry.name, configuration.resourceUrlLimit)
       ) {
@@ -100,32 +124,38 @@ export function startResourceCollection(
     handleResource(function () {
       return processResourceEntry(timing, configuration)
     })
-  })
+  }, excludeDocumentQuery)
   function handleResource(computeRawEvent) {
-    taskQueue.push(function () {
-      try {
-        const rawEvent = computeRawEvent()
-        if (rawEvent) {
-          if (
-            resourceTrackerManager &&
-            rawEvent.domainContext &&
-            rawEvent.domainContext.resourceTrackerId &&
-            resourceTrackerManager.trackRequestResource(
-              rawEvent.domainContext.resourceTrackerId,
-              rawEvent
-            )
-          ) {
-            return
-          }
-          lifeCycle.notify(LifeCycleEventType.RAW_RUM_EVENT_COLLECTED, rawEvent)
+    taskQueue.push(() => publishResource(computeRawEvent))
+  }
+  function publishResource(computeRawEvent) {
+    try {
+      const rawEvent = computeRawEvent()
+      if (rawEvent) {
+        if (
+          resourceTrackerManager &&
+          rawEvent.domainContext &&
+          rawEvent.domainContext.resourceTrackerId &&
+          resourceTrackerManager.trackRequestResource(
+            rawEvent.domainContext.resourceTrackerId,
+            rawEvent
+          )
+        ) {
+          return
         }
-      } catch (error) {
-        addTelemetryError(error)
+        lifeCycle.notify(LifeCycleEventType.RAW_RUM_EVENT_COLLECTED, rawEvent)
       }
-    })
+    } catch (error) {
+      addTelemetryError(error)
+    }
   }
   return {
     stop: function () {
+      started.unsubscribe()
+      completed.unsubscribe()
+      exiting.unsubscribe()
+      sessionExpired.unsubscribe()
+      fetchTimings.stop()
       webSocketSubscription.unsubscribe()
       performanceResourceSubscription.unsubscribe()
     },
@@ -142,20 +172,14 @@ export function startResourceCollection(
 
 export function processWebSocket(event) {
   var duration = event.endClocks.timeStamp - event.startClocks.timeStamp
-  var urlObj = urlParse(event.url).getParse()
   return {
     startTime: event.startClocks.relative,
     rawRumEvent: {
       date: event.startClocks.timeStamp,
       type: RumEventType.RESOURCE,
-      resource: {
+      resource: assign(getResourceUrlFields(event.url), {
         id: UUID(),
         type: ResourceType.WEBSOCKET,
-        url: event.url,
-        urlHost: urlObj.Host,
-        urlPath: urlObj.Path,
-        urlPathGroup: replaceNumberCharByPath(urlObj.Path),
-        urlQuery: getQueryParamsFromUrl(event.url),
         duration: toServerDuration(duration),
         websocket: {
           connectionId: event.connectionId,
@@ -188,7 +212,7 @@ export function processWebSocket(event) {
           protocol: event.protocol,
           setupDuration: toServerDuration(event.setupDuration)
         }
-      }
+      })
     },
     domainContext: {
       isWebSocket: true,
@@ -197,8 +221,19 @@ export function processWebSocket(event) {
   }
 }
 
-function processRequest(request, pageStateHistory, requestResourceEntryMatcher) {
-  var matchingTiming = requestResourceEntryMatcher.matchRequestResourceEntry(request)
+function getResourceUrlFields(rawUrl) {
+  var url = sanitizeDataUrl(rawUrl)
+  var parts = getUrlParts(url)
+  return {
+    url: url,
+    urlHost: parts.Host,
+    urlPath: parts.Path,
+    urlPathGroup: replaceNumberCharByPath(parts.Path),
+    urlQuery: getQueryParamsFromUrl(url)
+  }
+}
+
+function processRequest(request, pageStateHistory, matchingTiming) {
   var startClocks = matchingTiming
     ? relativeToClocks(matchingTiming.startTime)
     : request.startClocks
@@ -216,38 +251,38 @@ function processRequest(request, pageStateHistory, requestResourceEntryMatcher) 
     request.duration
   )
 
-  var urlObj = urlParse(request.url).getParse()
   var resourceEvent = extend2Lev(
     {
       date: startClocks.timeStamp,
-      resource: {
+      resource: assign(getResourceUrlFields(request.url), {
         id: UUID(),
         type: type,
         duration: duration,
+        durationSource: type === ResourceType.FETCH && (matchingTiming || duration !== undefined)
+          ? (matchingTiming ? 'resource_timing' : 'fetch_settled')
+          : undefined,
         method: request.method,
         status: request.status,
         statusGroup: getStatusGroup(request.status),
-        url: isLongDataUrl(request.url)
-          ? sanitizeDataUrl(request.url)
-          : request.url,
-        urlHost: urlObj.Host,
-        urlPath: urlObj.Path,
-        urlPathGroup: replaceNumberCharByPath(urlObj.Path),
-        urlQuery: getQueryParamsFromUrl(request.url),
         deliveryType:
           matchingTiming && computeResourceEntryDeliveryType(matchingTiming),
         protocol: matchingTiming && computeResourceEntryProtocol(matchingTiming)
-      },
+      }),
       type: RumEventType.RESOURCE
     },
     tracingInfo,
     correspondingTimingOverrides
   )
+  if (request.visitorId) {
+    resourceEvent.context = { visitor_id: request.visitorId }
+  }
   return {
     startTime: startClocks.relative,
     rawRumEvent: resourceEvent,
     domainContext: {
-      performanceEntry: matchingTiming,
+      performanceEntry: type === ResourceType.FETCH && matchingTiming
+        ? snapshotFetchTiming(matchingTiming)
+        : matchingTiming,
       xhr: request.xhr,
       requestHeaderContexts: request.requestHeaderContexts,
       response: request.response,
@@ -256,7 +291,9 @@ function processRequest(request, pageStateHistory, requestResourceEntryMatcher) 
       error: request.error,
       isAborted: request.isAborted,
       handlingStack: request.handlingStack,
-      resourceTrackerId: getResourceTrackerIdFromRequest(request)
+      resourceTrackerId: 'resourceTrackerId' in request
+        ? request.resourceTrackerId
+        : getResourceTrackerIdFromHeaders(request.requestHeaderContexts)
     }
   }
 }
@@ -266,24 +303,18 @@ function processResourceEntry(entry, configuration) {
   var tracingInfo = computeResourceEntryTracingInfo(entry)
   var type = computeResourceEntryType(entry)
   var entryMetrics = computeResourceEntryMetrics(entry)
-  var urlObj = urlParse(entry.name).getParse()
   var resourceEvent = extend2Lev(
     {
       date: startClocks.timeStamp,
-      resource: {
+      resource: assign(getResourceUrlFields(entry.name), {
         id: UUID(),
         type: type,
-        url: entry.name,
-        urlHost: urlObj.Host,
-        urlPath: urlObj.Path,
-        urlPathGroup: replaceNumberCharByPath(urlObj.Path),
-        urlQuery: getQueryParamsFromUrl(entry.name),
         method: 'GET',
         status: discardZeroStatus(entry.responseStatus),
         statusGroup: getStatusGroup(entry.responseStatus),
         deliveryType: computeResourceEntryDeliveryType(entry),
         protocol: computeResourceEntryProtocol(entry)
-      },
+      }),
       type: RumEventType.RESOURCE
     },
     tracingInfo,
@@ -362,37 +393,24 @@ function discardZeroStatus(statusCode) {
   return statusCode === 0 ? undefined : statusCode
 }
 
-function getResourceTrackerIdFromRequest(request) {
-  return getHeaderValue(request.requestHeaderContexts, 'x-rum-resource-id')
-}
-
-function getHeaderValue(headers, key) {
-  if (!headers || !key) {
-    return undefined
-  }
-
-  var normalizedKey = String(key).toLowerCase()
-
-  if (typeof headers.get === 'function') {
-    return headers.get(key) || headers.get(normalizedKey) || undefined
-  }
-
-  if (Array.isArray(headers)) {
-    for (var i = 0; i < headers.length; i += 1) {
-      var headerEntry = headers[i]
-      if (
-        Array.isArray(headerEntry) &&
-        String(headerEntry[0]).toLowerCase() === normalizedKey
-      ) {
-        return headerEntry[1]
+// Preserve the enumerable snapshot exposed to beforeSend. Some WebViews omit
+// newer WebIDL attributes from toJSON(), although the entry exposes them.
+function snapshotFetchTiming(entry) {
+  try {
+    if (typeof entry.toJSON === 'function') {
+      const snapshot = entry.toJSON()
+      if (snapshot && typeof snapshot === 'object') {
+        for (const key in entry) {
+          if (snapshot[key] === undefined) {
+            const value = entry[key]
+            if (typeof value !== 'function') snapshot[key] = value
+          }
+        }
+        return snapshot
       }
     }
-    return undefined
+  } catch {
+    // The original entry still has the browser metrics.
   }
-
-  for (var headerKey in headers) {
-    if (String(headerKey).toLowerCase() === normalizedKey) {
-      return headers[headerKey]
-    }
-  }
+  return entry
 }

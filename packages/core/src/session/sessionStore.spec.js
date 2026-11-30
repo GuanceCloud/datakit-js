@@ -7,6 +7,7 @@ import {
   SESSION_STORE_KEY,
   SESSION_TIME_OUT_DELAY
 } from './sessionConstants'
+import { processSessionStoreOperations } from './sessionStoreOperations'
 import { display } from '../helper/display'
 
 describe('sessionStore', () => {
@@ -218,6 +219,35 @@ describe('sessionStore', () => {
     store.stop()
   })
 
+  it('should report force completion after notifying updates or renewal', () => {
+    const store = startSessionStore(
+      { type: SessionPersistence.LOCAL_STORAGE },
+      'rum',
+      () => ({ trackingType: 'tracked', isTracked: true })
+    )
+    store.expandOrRenewSession()
+    const sessionId = store.getSession().id
+    const observed = []
+    store.sessionStateUpdateObservable.subscribe(() => observed.push('update'))
+    store.renewObservable.subscribe(() => observed.push('renew'))
+    const completed = jasmine.createSpy('completed').and.callFake(() => {
+      observed.push('complete')
+      expect(store.getSession().forcedSession).toBe('1')
+      expect(localStorage.getItem(SESSION_STORE_KEY)).toContain('forcedSession=1')
+    })
+    store.forceSession(completed)
+    expect(completed.calls.mostRecent().args[0].forcedSession).toBeUndefined()
+    store.forceSession(completed)
+    expect(completed.calls.mostRecent().args[0].forcedSession).toBe('1')
+    expect(store.getSession().id).toBe(sessionId)
+    store.expire()
+    store.forceSession(completed)
+    expect(completed.calls.mostRecent().args[0]).toBeUndefined()
+    expect(store.getSession().id).not.toBe(sessionId)
+    expect(observed).toEqual(['update', 'complete', 'update', 'complete', 'renew', 'complete'])
+    store.stop()
+  })
+
   it('should not restore an expired session when restarting the store', () => {
     const store = startSessionStore(
       { type: SessionPersistence.LOCAL_STORAGE },
@@ -240,4 +270,45 @@ describe('sessionStore', () => {
 
     store.stop()
   })
+
+  it('should report the real expiration boundary after delayed detection', () => {
+    const store = startSessionStore(
+      { type: SessionPersistence.LOCAL_STORAGE },
+      'rum',
+      function () {
+        return { trackingType: 'tracked', isTracked: true }
+      }
+    )
+    const expireSpy = jasmine.createSpy('expire')
+
+    store.expandOrRenewSession()
+    const sessionExpirationTime = Number(store.getSession().expire)
+    store.expireObservable.subscribe(expireSpy)
+
+    jasmine.clock().mockDate(
+      new Date(now.getTime() + SESSION_TIME_OUT_DELAY * 2)
+    )
+    store.expandSession()
+
+    expect(expireSpy).toHaveBeenCalledOnceWith(sessionExpirationTime)
+
+    store.stop()
+  })
+
+  it('can expire before the initial store read and cancels a trailing expansion on stop', () => {
+    const computeState = jasmine.createSpy('computeState').and.returnValue({ trackingType: '1', isTracked: true })
+    let store
+    processSessionStoreOperations({
+      process() {
+        store = startSessionStore({ type: SessionPersistence.LOCAL_STORAGE }, 'rum', computeState)
+        expect(() => store.expire()).not.toThrow()
+      }
+    }, { retrieveSession: () => ({}) })
+    store.expandOrRenewSession()
+    store.expandOrRenewSession()
+    store.stop()
+    jasmine.clock().tick(2000)
+    expect(computeState).toHaveBeenCalledTimes(1)
+  })
+
 })

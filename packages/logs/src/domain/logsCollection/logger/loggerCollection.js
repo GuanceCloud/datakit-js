@@ -5,6 +5,9 @@ import {
   timeStampNow,
   LifeCycleEventType,
   isArray,
+  globalConsole,
+  ConsoleApiName,
+  callMonitored,
   originalConsoleMethods
 } from '@cloudcare/browser-core'
 import { HandlerType } from '../../logger'
@@ -19,6 +22,18 @@ export var STATUS_PRIORITIES = {
   critical: 7,
   alert: 8,
   emerg: 9
+}
+
+var loggerToConsoleApiName = {
+  ok: ConsoleApiName.log,
+  debug: ConsoleApiName.debug,
+  info: ConsoleApiName.info,
+  notice: ConsoleApiName.info,
+  warn: ConsoleApiName.warn,
+  error: ConsoleApiName.error,
+  critical: ConsoleApiName.error,
+  alert: ConsoleApiName.error,
+  emerg: ConsoleApiName.error
 }
 
 export function startLoggerCollection(lifeCycle) {
@@ -67,11 +82,6 @@ export function isAuthorized(status, handlerType, logger) {
   )
 }
 function displayInConsole(data, messageContext) {
-  var status = data.status
-  var message = data.message
-  originalConsoleMethods[loggerToConsoleApiName[status]].call(
-    globalConsole,
-    message,
-    messageContext
-  )
+  var method = originalConsoleMethods[loggerToConsoleApiName[data.status]] || originalConsoleMethods.log
+  callMonitored(method, globalConsole, [data.message, messageContext])
 }

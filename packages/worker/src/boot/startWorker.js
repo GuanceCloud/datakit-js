@@ -1,3 +1,4 @@
+import { SDKMap } from '@cloudcare/browser-core/worker'
 import { concatBuffers } from '@cloudcare/browser-core/worker'
 import { Deflate, constants, string2buf } from '../domain/deflate'
 
@@ -6,11 +7,13 @@ export function startWorker(workerScope) {
     workerScope = self
   }
   try {
-    var streams = new Map()
+    var streams = new SDKMap()
     workerScope.addEventListener('message', function (event) {
       try {
         var response = handleAction(streams, event.data)
-        if (response) {
+        if (response && response.type === 'wrote') {
+          workerScope.postMessage(response, [response.result.buffer, response.trailer.buffer])
+        } else if (response) {
           workerScope.postMessage(response)
         }
       } catch (error) {
@@ -59,17 +62,18 @@ function handleAction(streams, message) {
         deflate = new Deflate()
         streams.set(message.streamId, deflate)
       }
-      var previousChunksLength = deflate.chunks.length
-
       // TextEncoder is not supported on old browser version like Edge 18, therefore we use string2buf
       var binaryData = string2buf(message.data)
       deflate.push(binaryData, constants.Z_SYNC_FLUSH)
-
+      // onData stores views into 16 KiB output buffers. Only this write's
+      // bytes are needed here. The compressor keeps its own stream state.
+      var result = concatBuffers(deflate.chunks)
+      deflate.chunks.length = 0
       return {
         type: 'wrote',
         id: message.id,
         streamId: message.streamId,
-        result: concatBuffers(deflate.chunks.slice(previousChunksLength)),
+        result: result,
         trailer: makeTrailer(deflate),
         additionalBytesCount: binaryData.length
       }

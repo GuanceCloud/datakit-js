@@ -1,7 +1,9 @@
 import {
   DEFAULT_PROGRAMMATIC_ACTION_NAME_ATTRIBUTE,
+  ACTION_NAME_PLACEHOLDER,
   getActionNameFromElement
 } from './getActionNameFromElement'
+import { NodePrivacyLevel } from '../../../constants'
 
 describe('getActionNameFromElement', () => {
   it('should prefer programmatic action names from ancestors', () => {
@@ -49,9 +51,11 @@ describe('getActionNameFromElement', () => {
     button.innerText = 'Ignored Text'
     wrapper.appendChild(button)
 
-    expect(getActionNameFromElement(button, 'data-action-name')).toBe(
-      'Custom Checkout'
-    )
+    expect(
+      getActionNameFromElement(button, {
+        actionNameAttribute: 'data-action-name'
+      })
+    ).toBe('Custom Checkout')
   })
 
   it('should use priority attributes like value and aria-label before text fallback', () => {
@@ -128,6 +132,122 @@ describe('getActionNameFromElement', () => {
     wrapper.appendChild(button)
 
     expect(getActionNameFromElement(button)).toBe('Save Changes')
+  })
+
+  describe('action name privacy', () => {
+    const privacyConfiguration = {
+      enablePrivacyForActionName: true,
+      defaultPrivacyLevel: NodePrivacyLevel.ALLOW
+    }
+
+    it('should replace a masked automatic action name with a fixed placeholder', () => {
+      const button = document.createElement('button')
+      button.innerText = 'Customer account 42'
+
+      expect(
+        getActionNameFromElement(
+          button,
+          privacyConfiguration,
+          false,
+          NodePrivacyLevel.MASK
+        )
+      ).toBe(ACTION_NAME_PLACEHOLDER)
+    })
+
+    it('should preserve an explicitly declared action name on a masked element', () => {
+      const button = document.createElement('button')
+      button.setAttribute(
+        DEFAULT_PROGRAMMATIC_ACTION_NAME_ATTRIBUTE,
+        'Open account'
+      )
+      button.innerText = 'Customer account 42'
+
+      expect(
+        getActionNameFromElement(
+          button,
+          privacyConfiguration,
+          false,
+          NodePrivacyLevel.MASK
+        )
+      ).toBe('Open account')
+    })
+
+    it('should exclude masked descendants from an allowed textual action name', () => {
+      const button = document.createElement('button')
+      button.appendChild(document.createTextNode('Open account'))
+      const secret = document.createElement('span')
+      secret.setAttribute('data-gc-privacy', 'mask')
+      secret.appendChild(document.createTextNode('Customer 42'))
+      button.appendChild(secret)
+      document.body.appendChild(button)
+
+      try {
+        expect(
+          getActionNameFromElement(
+            button,
+            privacyConfiguration,
+            false,
+            NodePrivacyLevel.ALLOW
+          )
+        ).toBe('Open account')
+      } finally {
+        button.remove()
+      }
+    })
+
+    it('should mask a standard action attribute inherited from a masked ancestor', () => {
+      const parent = document.createElement('div')
+      parent.setAttribute('data-gc-privacy', 'mask')
+      parent.setAttribute('aria-label', 'Customer account 42')
+      const target = document.createElement('span')
+      target.setAttribute('data-gc-privacy', 'allow')
+      parent.appendChild(target)
+      document.body.appendChild(parent)
+
+      try {
+        expect(
+          getActionNameFromElement(
+            target,
+            privacyConfiguration,
+            false,
+            NodePrivacyLevel.ALLOW
+          )
+        ).toBe(ACTION_NAME_PLACEHOLDER)
+      } finally {
+        parent.remove()
+      }
+    })
+
+    it('should mask standard attributes on private form controls', () => {
+      const input = document.createElement('input')
+      input.setAttribute('placeholder', 'Customer account 42')
+
+      expect(
+        getActionNameFromElement(
+          input,
+          {
+            enablePrivacyForActionName: true,
+            defaultPrivacyLevel: NodePrivacyLevel.MASK_USER_INPUT
+          },
+          false,
+          NodePrivacyLevel.MASK_USER_INPUT
+        )
+      ).toBe(ACTION_NAME_PLACEHOLDER)
+    })
+
+    it('should keep the legacy textual name when privacy is disabled', () => {
+      const button = document.createElement('button')
+      button.innerText = 'Customer account 42'
+
+      expect(
+        getActionNameFromElement(
+          button,
+          { enablePrivacyForActionName: false },
+          false,
+          NodePrivacyLevel.MASK
+        )
+      ).toBe('Customer account 42')
+    })
   })
 
   describe('shadow DOM support', () => {

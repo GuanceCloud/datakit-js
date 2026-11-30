@@ -1,3 +1,5 @@
+import { isSafeKey } from './isSafeKey'
+import { SDKMap } from './sdkMap'
 import { display } from './display'
 import { setTimeout, clearTimeout } from './timer'
 import { computeNavigationStart } from './navigationStart'
@@ -30,13 +32,20 @@ export var each = function (obj, iterator, context) {
     }
   }
 }
-export function assign(target) {
-  each(slice.call(arguments, 1), function (source) {
-    for (var prop in source) {
-      if (Object.prototype.hasOwnProperty.call(source, prop)) {
-        target[prop] = source[prop]
+function forEachOwnProperty(args, copy) {
+  for (var i = 1; i < args.length; i++) {
+    var source = args[i]
+    for (var key in source) {
+      if (hasOwnProperty.call(source, key) && isSafeKey(key)) {
+        copy(key, source[key])
       }
     }
+  }
+}
+
+export function assign(target) {
+  forEachOwnProperty(arguments, function (key, value) {
+    target[key] = value
   })
   return target
 }
@@ -45,36 +54,25 @@ export function shallowClone(object) {
   return assign({}, object)
 }
 export var extend = function (obj) {
-  each(slice.call(arguments, 1), function (source) {
-    for (var prop in source) {
-      if (source[prop] !== void 0) {
-        obj[prop] = source[prop]
-      }
-    }
+  forEachOwnProperty(arguments, function (key, value) {
+    if (value !== undefined) obj[key] = value
   })
   return obj
 }
 export var extend2Lev = function (obj) {
-  each(slice.call(arguments, 1), function (source) {
-    for (var prop in source) {
-      if (source[prop] !== void 0) {
-        if (isObject(source[prop]) && isObject(obj[prop])) {
-          extend(obj[prop], source[prop])
-        } else {
-          obj[prop] = source[prop]
-        }
-      }
+  forEachOwnProperty(arguments, function (key, value) {
+    if (value === undefined) return
+    if (hasOwnProperty.call(obj, key) && isObject(value) && isObject(obj[key])) {
+      extend(obj[key], value)
+    } else {
+      obj[key] = value
     }
   })
   return obj
 }
 export var coverExtend = function (obj) {
-  each(slice.call(arguments, 1), function (source) {
-    for (var prop in source) {
-      if (source[prop] !== void 0 && obj[prop] === void 0) {
-        obj[prop] = source[prop]
-      }
-    }
+  forEachOwnProperty(arguments, function (key, value) {
+    if (value !== undefined && obj[key] === undefined) obj[key] = value
   })
   return obj
 }
@@ -621,23 +619,46 @@ export function replaceNumberCharByPath(path) {
   return pathGroup || '/'
 }
 
+const urlFieldIndexes = {
+  Username: 4,
+  Password: 5,
+  Port: 7,
+  Protocol: 2,
+  Host: 6,
+  Path: 8,
+  URL: 0,
+  QueryString: 9,
+  Fragment: 10
+}
+function createUrlPattern() {
+  return /^((\w+):\/\/)?((\w+):?(\w+)?@)?([^\/\?:]+):?(\d+)?(\/?[^\?#]+)?\??([^#]+)?#?(\w*)/
+}
+
+const urlPattern = createUrlPattern()
+
+function readUrlFields(url, values, fields, pattern) {
+  const match = pattern.exec(url)
+  if (!match) throw 'DPURLParser::_parse -> Invalid URL'
+  for (const field in fields) {
+    values[field] = match[fields[field]] || ''
+  }
+  values.Path = values.Path || '/'
+  values.Hostname = values.Host.replace(/:\d+$/, '')
+  values.Origin = values.Protocol + '://' + values.Hostname + (values.Port ? ':' + values.Port : '')
+  return values
+}
+
+// Event collection only reads the fields. Avoid constructing the mutable URL
+// editor and its methods for each resource, view and tracing header.
+export function getUrlParts(url) {
+  return url === undefined ? {} : readUrlFields(url, {}, urlFieldIndexes, urlPattern)
+}
+
 export var urlParse = function (para) {
   var URLParser = function (a) {
-    this._fields = {
-      Username: 4,
-      Password: 5,
-      Port: 7,
-      Protocol: 2,
-      Host: 6,
-      Path: 8,
-      URL: 0,
-      QueryString: 9,
-      Fragment: 10
-    }
+    this._fields = { ...urlFieldIndexes }
     this._values = {}
-    this._regex = null
-    this._regex =
-      /^((\w+):\/\/)?((\w+):?(\w+)?@)?([^\/\?:]+):?(\d+)?(\/?[^\?#]+)?\??([^#]+)?#?(\w*)/
+    this._regex = createUrlPattern()
 
     if (typeof a != 'undefined') {
       this._parse(a)
@@ -686,25 +707,7 @@ export var urlParse = function (para) {
   }
   URLParser.prototype._parse = function (a) {
     this._initValues()
-    var b = this._regex.exec(a)
-    if (!b) {
-      throw 'DPURLParser::_parse -> Invalid URL'
-    }
-    for (var c in this._fields) {
-      if (typeof b[this._fields[c]] != 'undefined') {
-        this._values[c] = b[this._fields[c]]
-      }
-    }
-    this._values['Path'] = this._values['Path'] || '/'
-    this._values['Hostname'] = this._values['Host'].replace(/:\d+$/, '')
-    this._values['Origin'] =
-      this._values['Protocol'] +
-      '://' +
-      this._values['Hostname'] +
-      (this._values.Port ? ':' + this._values.Port : '')
-    // this._values['Hostname'] = this._values['Host'].replace(/:\d+$/, '')
-    // this._values['Origin'] =
-    //   this._values['Protocol'] + '://' + this._values['Hostname']
+    readUrlFields(a, this._values, this._fields, this._regex)
   }
   return new URLParser(para)
 }
@@ -964,19 +967,22 @@ export var getHostname = function (url, defaultValue) {
   return hostname || defaultValue
 }
 export var getQueryParamsFromUrl = function (url) {
-  var result = {}
-  var arr = url.split('?')
-  var queryString = arr[1] || ''
-  if (queryString) {
-    result = getURLSearchParams('?' + queryString)
-  }
-  return result
+  var queryStart = url.indexOf('?')
+  var fragment = url.indexOf('#')
+  return queryStart < 0 || (fragment >= 0 && fragment < queryStart)
+    ? {}
+    : getURLSearchParams(url.slice(queryStart, fragment < 0 ? undefined : fragment))
 }
 
 export var getURLSearchParams = function (queryString) {
   queryString = queryString || ''
   var decodeParam = function (str) {
-    return decodeURIComponent(str)
+    try {
+      return decodeURIComponent(str)
+    } catch {
+      // A malformed component is still a valid URL for Fetch.
+      return str
+    }
   }
   var args = {}
   var query = queryString.substring(1)
@@ -1066,7 +1072,13 @@ export function mergeInto(destination, source, circularReferenceChecker) {
   } else if (Array.isArray(source)) {
     var merged = Array.isArray(destination) ? destination : []
     for (var i = 0; i < source.length; ++i) {
-      merged[i] = mergeInto(merged[i], source[i], circularReferenceChecker)
+      merged[i] = mergeInto(
+        destination === merged && Object.prototype.hasOwnProperty.call(merged, i)
+          ? merged[i]
+          : undefined,
+        source[i],
+        circularReferenceChecker
+      )
     }
     return merged
   }
@@ -1074,11 +1086,23 @@ export function mergeInto(destination, source, circularReferenceChecker) {
   var merged = getType(destination) === 'object' ? destination : {}
   for (var key in source) {
     if (Object.prototype.hasOwnProperty.call(source, key)) {
-      merged[key] = mergeInto(
-        merged[key],
+      var value = mergeInto(
+        destination === merged && Object.prototype.hasOwnProperty.call(merged, key)
+          ? merged[key]
+          : undefined,
         source[key],
         circularReferenceChecker
       )
+      if (key === '__proto__') {
+        Object.defineProperty(merged, key, {
+          value: value,
+          enumerable: true,
+          configurable: true,
+          writable: true
+        })
+      } else {
+        merged[key] = value
+      }
     }
   }
   return merged
@@ -1384,7 +1408,7 @@ export function findCommaSeparatedValue(rawString, name) {
 }
 
 export function findCommaSeparatedValues(rawString) {
-  var result = new Map()
+  var result = new SDKMap()
   COMMA_SEPARATED_KEY_VALUE.lastIndex = 0
   // eslint-disable-next-line no-constant-condition
   while (true) {
@@ -1399,8 +1423,8 @@ export function findCommaSeparatedValues(rawString) {
 }
 export function findByPath(source, path) {
   var pathArr = path.split('.')
-  while (pathArr.length) {
-    var key = pathArr.shift()
+  for (var index = 0; index < pathArr.length; index++) {
+    var key = pathArr[index]
     if (
       source &&
       isObject(source) &&

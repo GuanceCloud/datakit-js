@@ -1,18 +1,36 @@
 import type { Logger, LoggerConfiguration } from './logger'
 import type {
   LogsInitConfiguration,
+  LogsLegacyInitConfiguration,
   LogsSiteConfiguration
 } from './configuration'
 import type { User, Context } from '@cloudcare/browser-core'
+export type {
+  Logger,
+  LoggerConfiguration,
+  LogsMessage,
+  StatusType,
+  HandlerType
+} from './logger'
+export type {
+  LogsBaseInitConfiguration,
+  LogsInitConfiguration,
+  LogsLegacyInitConfiguration,
+  LogsSiteConfiguration
+} from './configuration'
 export interface InternalContext {
   session: {
     id: string | undefined
   }
 }
+/** If API construction fails, collection is disabled and loggers remain callable and silent. */
 export declare const datafluxLogs: {
   logger: Logger
   init: (
-    initConfiguration: LogsInitConfiguration | LogsSiteConfiguration
+    initConfiguration:
+      | LogsInitConfiguration
+      | LogsSiteConfiguration
+      | LogsLegacyInitConfiguration
   ) => void
   getGlobalContext: () => Context
   setGlobalContext: (context: any) => void
@@ -23,6 +41,7 @@ export declare const datafluxLogs: {
   getLogger: (name: string) => Logger | undefined
   getInitConfiguration: () =>
     | LogsInitConfiguration
+    | LogsLegacyInitConfiguration
     | LogsSiteConfiguration
     | undefined
   getInternalContext: (

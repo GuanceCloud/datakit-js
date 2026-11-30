@@ -1,13 +1,13 @@
 {
     "name": "@cloudcare/browser-core",
-    "version": "3.3.13",
+    "version": "3.3.26",
     "main": "cjs/index.js",
     "module": "esm/index.js",
     "types": "types/index.d.ts",
     "scripts": {
         "build": "run-p build:cjs build:esm",
-        "build:cjs": "rm -rf cjs && babel --config-file ./babel.cjs.json --out-dir cjs ./src",
-        "build:esm": "rm -rf esm && babel --config-file ./babel.esm.json --out-dir esm ./src "
+        "build:cjs": "rm -rf cjs && babel --config-file ./babel.cjs.json --out-dir cjs ./src && node ../../scripts/strip-source-map-sources-content.js cjs",
+        "build:esm": "rm -rf esm && babel --config-file ./babel.esm.json --out-dir esm ./src && node ../../scripts/optimize-esm.js esm && node ../../scripts/strip-source-map-sources-content.js esm"
     },
     "keywords": [
         "dataflux",

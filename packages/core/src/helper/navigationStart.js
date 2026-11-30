@@ -10,7 +10,7 @@ export function computeNavigationStart(performanceObject, currentTime) {
   }
 
   if (isValidNavigationStart(performanceObject.timeOrigin)) {
-    return performanceObject.timeOrigin
+    return Math.round(performanceObject.timeOrigin)
   }
 
   return Math.round(currentTime - performanceObject.now())

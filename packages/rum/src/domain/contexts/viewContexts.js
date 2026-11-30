@@ -2,7 +2,7 @@ import {
   SESSION_TIME_OUT_DELAY,
   createValueHistory,
   LifeCycleEventType,
-  urlParse
+  getUrlParts
 } from '@cloudcare/browser-core'
 
 export var VIEW_CONTEXT_TIME_OUT_DELAY = SESSION_TIME_OUT_DELAY
@@ -39,7 +39,7 @@ export function startViewContexts(lifeCycle) {
       context: view.context,
       id: view.id,
       name: view.name,
-      path: urlParse(view.url || location.href).getParse().Path,
+      path: getUrlParts(view.url || location.href).Path,
       startClocks: view.startClocks
     }
   }

@@ -56,7 +56,10 @@ export function startRecording(
   var finalReplayTimeAnchorRequested = false
   var hasSegmentCollection = false
   function emitFinalReplayTimeAnchor() {
-    if (finalReplayTimeAnchorRequested) {
+    if (
+      finalReplayTimeAnchorRequested ||
+      document.visibilityState !== 'visible'
+    ) {
       return true
     }
     var admissionResult = emitReplayTimeAnchor()
@@ -235,14 +238,18 @@ export function startRecording(
       if (isRecordErrorSessionReplay) {
         var sessionStateUpdateSubscription =
           sessionManager.sessionStateUpdateObservable.subscribe(
-            ({ previousState, newState }) => {
-              if (!previousState.hasError && newState.hasError) {
+            ({ newState }) => {
+              if (
+                isRecordErrorSessionReplay &&
+                (newState.hasError || newState.forcedSession)
+              ) {
                 isRecordErrorSessionReplay = false
                 replayTimeAnchorsEnabled = true
                 unlockSegment()
                 // Error-only recordings do not need periodic anchor-only
                 // segments while their buffer is locked. Establish the live
-                // timeline immediately when the first error unlocks it.
+                // timeline immediately when an error or forced session
+                // unlocks it.
                 emitReplayTimeAnchor()
               }
             }
@@ -281,6 +288,7 @@ export function startRecording(
         emit: wrappedEmit,
         $rEmitBaseline: wrappedEmitBaseline,
         configuration: configuration,
+        $rGetDocumentUrl: viewContexts.$rGetDocumentUrl,
         lifeCycle: lifeCycle,
         sessionManager: sessionManager,
         $rWasLastEmitBackpressured: wasLastEmitBackpressured,
@@ -299,6 +307,7 @@ export function startRecording(
       _record = recordImpl({
         emit: addRecord,
         configuration: configuration,
+        $rGetDocumentUrl: viewContexts.$rGetDocumentUrl,
         lifeCycle: lifeCycle,
         sessionManager: sessionManager,
         $rWasLastEmitBackpressured: wasLastEmitBackpressured,
@@ -361,7 +370,13 @@ export function startRecording(
         // mutations are never attached to the stale pre-overflow snapshot.
         _record.flushMutations()
         flushCanvasCommands()
-        return emitReplayTimeAnchor()
+        if (
+          pageExitEvent.reason === PageExitReason.HIDDEN ||
+          document.visibilityState === 'visible'
+        ) {
+          return emitReplayTimeAnchor()
+        }
+        return
       }
       if (!flushScheduledFullSnapshot()) {
         // The segment is still writable in this hook. Give a paged raw/shadow

@@ -1,0 +1,1321 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Visitor ID Header Smoke Demo</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family:
+          Inter,
+          ui-sans-serif,
+          system-ui,
+          -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          sans-serif;
+        color: #172033;
+        background: #f3f6fa;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 32px 20px;
+      }
+
+      main {
+        width: min(980px, 100%);
+        margin: 0 auto;
+      }
+
+      header,
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      h1,
+      h2 {
+        margin: 0;
+      }
+
+      h1 {
+        font-size: 24px;
+      }
+
+      h2 {
+        margin-top: 26px;
+        font-size: 16px;
+      }
+
+      p {
+        color: #526174;
+        line-height: 1.6;
+      }
+
+      button {
+        min-height: 40px;
+        padding: 0 16px;
+        border: 1px solid #8795a8;
+        border-radius: 7px;
+        background: #ffffff;
+        color: inherit;
+        font: inherit;
+        font-weight: 650;
+        cursor: pointer;
+      }
+
+      button:disabled {
+        cursor: wait;
+        opacity: 0.5;
+      }
+
+      dl {
+        display: grid;
+        grid-template-columns: 210px minmax(0, 1fr);
+        gap: 10px 18px;
+        margin: 24px 0 0;
+        padding: 22px;
+        border: 1px solid #d1d9e4;
+        border-radius: 10px;
+        background: #ffffff;
+      }
+
+      dt {
+        font-weight: 700;
+      }
+
+      dd {
+        min-width: 0;
+        margin: 0;
+        overflow-wrap: anywhere;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+
+      .pass {
+        color: #137548;
+      }
+
+      .fail {
+        color: #b42318;
+      }
+
+      pre {
+        min-height: 300px;
+        margin: 12px 0 0;
+        padding: 18px;
+        overflow: auto;
+        border: 1px solid #d1d9e4;
+        border-radius: 10px;
+        background: #111827;
+        color: #e5edf7;
+        font-size: 12px;
+        line-height: 1.55;
+        white-space: pre-wrap;
+      }
+
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>Visitor ID Header Smoke Demo</h1>
+          <p>
+            验证 String、RegExp、Function 匹配，XHR/Fetch 共用稳定
+            ID，主动轮转，请求参数与链路追踪兼容，以及 RUM
+            <code>context.visitor_id</code> 一致性。
+          </p>
+          <p>
+            为隔离采样模式，每次运行会重建当前站点的默认 RUM 会话。
+          </p>
+        </div>
+        <div class="toolbar">
+          <button id="storage-mode" type="button">存储轮转降级校验</button>
+          <button id="sampling-mode" type="button">零采样校验</button>
+          <button id="run" type="button">重新运行</button>
+        </div>
+      </header>
+
+      <dl>
+        <dt>结果</dt>
+        <dd id="result">等待运行</dd>
+        <dt>运行 ID</dt>
+        <dd id="run-id"></dd>
+        <dt>采样模式</dt>
+        <dd id="sampling-status"></dd>
+        <dt>初始 Visitor ID</dt>
+        <dd id="initial-id">等待请求</dd>
+        <dt>轮转后 Visitor ID</dt>
+        <dd id="rotated-id">等待轮转</dd>
+        <dt>匹配覆盖</dt>
+        <dd id="matcher-status">等待请求</dd>
+        <dt>RUM 上下文</dt>
+        <dd id="context-status">等待事件</dd>
+        <dt>Intake</dt>
+        <dd id="intake-status">等待上报</dd>
+      </dl>
+
+      <h2>可复核证据</h2>
+      <pre id="details"></pre>
+    </main>
+
+    <script>
+      ;(function () {
+        // Sampling is persisted for the lifetime of a session. Reset only the
+        // default session cookie used by this demo before SDK initialization,
+        // so switching modes cannot inherit the previous run's sampling draw.
+        // Keep the visitor stores intact for persistence and recovery checks.
+        document.cookie =
+          '_gc_s_cs0_d0_sec0_part0=; Max-Age=0; Path=/; SameSite=Strict'
+        var params = new URLSearchParams(location.search)
+        if (params.has('slim') && params.has('without-weakset')) {
+          // This is a modern-browser capability simulation, not an IE11 test.
+          window.WeakSet = undefined
+          window.__visitorIdMissingWeakSetBeforeBundle =
+            typeof window.WeakSet === 'undefined'
+        }
+        if (params.has('reserved-header')) {
+          var originalConsoleError = console.error
+          window.__visitorIdReservedHeaderErrors = []
+          console.error = function () {
+            var message = Array.prototype.join.call(arguments, ' ')
+            if (message.indexOf('Visitor ID header') !== -1) {
+              window.__visitorIdReservedHeaderErrors.push(message)
+            }
+            return originalConsoleError.apply(this, arguments)
+          }
+          window.__restoreVisitorIdConsole = function () {
+            console.error = originalConsoleError
+          }
+          return
+        }
+        if (params.has('storage-recovery')) {
+          if (params.get('recovery-stage') === 'reload') {
+            return
+          }
+          var nativeLocalStorage = window.localStorage
+          var nativeSessionStorage = window.sessionStorage
+          nativeLocalStorage.removeItem('_gc_visitor_id')
+          nativeSessionStorage.removeItem('_gc_visitor_id')
+          var recovery = (window.__visitorIdStorageRecovery = {
+            writable: false,
+            cleanupDenied: false
+          })
+          Object.defineProperty(window, 'localStorage', {
+            configurable: true,
+            value: {
+              getItem: function (key) {
+                return nativeLocalStorage.getItem(key)
+              },
+              setItem: function (key, value) {
+                if (key === '_gc_visitor_id' && !recovery.writable) {
+                  throw new Error('Demo localStorage write is unavailable')
+                }
+                return nativeLocalStorage.setItem(key, value)
+              },
+              removeItem: function (key) {
+                return nativeLocalStorage.removeItem(key)
+              }
+            }
+          })
+          Object.defineProperty(window, 'sessionStorage', {
+            configurable: true,
+            value: {
+              getItem: function (key) {
+                return nativeSessionStorage.getItem(key)
+              },
+              setItem: function (key, value) {
+                return nativeSessionStorage.setItem(key, value)
+              },
+              removeItem: function (key) {
+                if (key === '_gc_visitor_id') {
+                  recovery.cleanupDenied = true
+                  throw new Error('Demo stale session cleanup is unavailable')
+                }
+                return nativeSessionStorage.removeItem(key)
+              }
+            }
+          })
+          return
+        }
+        if (!params.has('storage-fallback')) {
+          return
+        }
+        window.sessionStorage.removeItem('_gc_visitor_id')
+        var staleRecord = JSON.stringify({
+          id: 'p00000000000000000000000000000001',
+          createdAt: Date.now() - 1000
+        })
+        var staleStorage = {
+          getItem: function (key) {
+            return key === '_gc_visitor_id' ? staleRecord : null
+          },
+          setItem: function () {},
+          removeItem: function () {}
+        }
+        Object.defineProperty(window, 'localStorage', {
+          configurable: true,
+          value: staleStorage
+        })
+      })()
+    </script>
+    <script>
+      document.write(
+        '<script src="' +
+          (new URLSearchParams(location.search).has('slim')
+            ? './dataflux-rum-slim.js'
+            : './dataflux-rum.js') +
+          '"></scr' + 'ipt>'
+      )
+    </script>
+    <script>
+      ;(function () {
+        var params = new URLSearchParams(location.search)
+        var storageRecovery = params.has('storage-recovery')
+        var reservedHeader = params.has('reserved-header')
+        var useCn3 = !storageRecovery && !reservedHeader && params.has('cn3')
+        var zeroSampling = params.has('zero-sampling')
+        var storageFallback = params.has('storage-fallback')
+        var slimBundle = params.has('slim')
+        var simulateMissingWeakSet = slimBundle && params.has('without-weakset')
+        var cn3ClientToken = useCn3
+          ? sessionStorage.getItem('visitor-id-demo-client-token')
+          : undefined
+        var runId = params.get('run') || String(Date.now())
+        var startedAt = Date.now()
+        var status = {
+          result: document.getElementById('result'),
+          runId: document.getElementById('run-id'),
+          sampling: document.getElementById('sampling-status'),
+          initialId: document.getElementById('initial-id'),
+          rotatedId: document.getElementById('rotated-id'),
+          matcher: document.getElementById('matcher-status'),
+          context: document.getElementById('context-status'),
+          intake: document.getElementById('intake-status'),
+          details: document.getElementById('details')
+        }
+        var result = (window.__visitorIdSmoke = {
+          applicationId: useCn3 ? 'test_dcl' : 'visitor-id-smoke',
+          service: 'browser-sdk-visitor-id-demo',
+          env: useCn3 ? 'cn3-demo' : 'demo',
+          runId: runId,
+          bundle: slimBundle ? 'slim' : 'full',
+          compatibilitySimulation: simulateMissingWeakSet
+            ? {
+                description: '现代浏览器缺 WeakSet 能力模拟，非真实 IE11',
+                weakSetMissingBeforeBundle:
+                  window.__visitorIdMissingWeakSetBeforeBundle === true
+              }
+            : null,
+          mode: storageRecovery
+            ? 'local-storage-recovery'
+            : reservedHeader
+              ? 'local-reserved-header'
+              : useCn3
+                ? 'cn3'
+                : zeroSampling
+                  ? 'local-zero-sampling'
+                  : storageFallback
+                    ? 'local-storage-reset-fallback'
+                    : 'local',
+          completed: false,
+          passed: false,
+          requestEvidence: {},
+          rumContexts: [],
+          contextEvidence: [],
+          intakeEvents: [],
+          intakeStatuses: [],
+          errors: []
+        })
+        var nativeFetch = window.fetch
+        var nativeSetRequestHeader = XMLHttpRequest.prototype.setRequestHeader
+        var delegatedVisitorHeaderCalls = 0
+        XMLHttpRequest.prototype.setRequestHeader = function (name) {
+          if (
+            typeof name === 'string' &&
+            name.toLowerCase() === 'x-demo-visitor-id'
+          ) {
+            delegatedVisitorHeaderCalls += 1
+          }
+          return nativeSetRequestHeader.apply(this, arguments)
+        }
+        window.fetch = function (input, init) {
+          var requestUrl = input instanceof Request ? input.url : String(input)
+          if (requestUrl.indexOf('https://api.example.com') === 0) {
+            var requestHeaders = new Headers(
+              init && init.headers
+                ? init.headers
+                : input instanceof Request
+                  ? input.headers
+                  : undefined
+            )
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  visitorId: requestHeaders.get('x-demo-visitor-id')
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' }
+                }
+              )
+            )
+          }
+          return nativeFetch.apply(this, arguments).then(function (response) {
+            if (requestUrl.indexOf('/v1/write/rum') !== -1) {
+              result.intakeStatuses.push(response.status)
+              render()
+            }
+            return response
+          })
+        }
+
+        status.runId.textContent = runId
+        status.sampling.textContent = zeroSampling
+          ? 'sessionSampleRate=0 / tracingSampleRate=0'
+          : 'sessionSampleRate=100 / tracingSampleRate=100'
+        if (storageFallback) {
+          status.sampling.textContent += ' / localStorage 保留旧值且拒绝写入'
+        }
+        document.getElementById('storage-mode').textContent = storageFallback
+          ? '恢复正常存储'
+          : '存储轮转降级校验'
+        document.getElementById('storage-mode').disabled = useCn3
+        document.getElementById('sampling-mode').textContent = zeroSampling
+          ? '切换正常采样'
+          : '零采样校验'
+        document.getElementById('sampling-mode').disabled = useCn3
+        if (storageRecovery || reservedHeader) {
+          status.sampling.textContent = storageRecovery
+            ? '同一时间戳 session → persistent，保留旧副本并刷新复核'
+            : '独立实例：验证 SDK 保留请求头配置被拒绝'
+          document.getElementById('sampling-mode').disabled = true
+          document.getElementById('storage-mode').disabled = true
+        }
+        if (slimBundle) {
+          status.sampling.textContent += ' / slim'
+        }
+        if (simulateMissingWeakSet) {
+          status.sampling.textContent += ' / 缺 WeakSet 能力模拟（非真实 IE11）'
+        }
+
+        function render() {
+          status.result.textContent = result.completed
+            ? result.passed
+              ? 'Passed'
+              : 'Failed'
+            : 'Running'
+          status.result.className = result.completed
+            ? result.passed
+              ? 'pass'
+              : 'fail'
+            : ''
+          status.initialId.textContent =
+            result.requestEvidence.stringFetch || '等待请求'
+          status.rotatedId.textContent =
+            result.requestEvidence.functionFetch || '等待轮转'
+          status.matcher.textContent = result.requestEvidence.regexpXhr
+            ? 'String / RegExp / Function 已命中；同名 Header 已覆盖；unmatched=' +
+              String(result.requestEvidence.unmatched)
+            : '等待请求'
+          var contextValues = result.rumContexts.length
+            ? result.rumContexts
+            : [
+                result.requestEvidence.initialGlobalContext,
+                result.requestEvidence.globalContext
+              ].filter(Boolean)
+          status.context.textContent = contextValues.length
+            ? contextValues.join(' -> ')
+            : '等待事件'
+          status.intake.textContent = zeroSampling
+            ? result.completed && result.intakeStatuses.length === 0
+              ? '未产生 RUM intake；请求头仍已验证'
+              : '等待零采样观察'
+            : useCn3
+              ? result.intakeStatuses.length
+                ? 'HTTP ' + result.intakeStatuses.join(', ') + '；等待 CN3 回读'
+                : '等待 CN3 intake 响应'
+              : result.intakeEvents.length
+                ? 'HTTP 204，读回 ' + result.intakeEvents.length + ' 条事件'
+                : '等待本地 intake'
+          if (storageRecovery || reservedHeader) {
+            status.intake.textContent = '独立配置校验：RUM 未采样；验证 HTTP 请求回显'
+          }
+          status.details.textContent = JSON.stringify(result, null, 2)
+        }
+
+        function recordError(error) {
+          result.errors.push(
+            error && error.message ? error.message : String(error)
+          )
+          result.completed = true
+          result.passed = false
+          render()
+        }
+
+        function fetchEcho(matcher, callerHeader, delay) {
+          var init = callerHeader
+            ? { headers: { 'x-demo-visitor-id': callerHeader } }
+            : undefined
+          var query = '?run=' + encodeURIComponent(runId)
+          if (delay) {
+            query += '&delay=' + encodeURIComponent(delay)
+          }
+          return fetch(
+            '/__demo/visitor-id/' + matcher + query,
+            init
+          ).then(function (response) {
+            if (!response.ok) {
+              throw new Error('Fetch echo failed with ' + response.status)
+            }
+            return response.json()
+          })
+        }
+
+        function fetchUrlEcho(url) {
+          return fetch(url).then(function (response) {
+            return response.json()
+          })
+        }
+
+        function fetchInheritedInit() {
+          return fetch(
+            '/__demo/visitor-id/string-inherited?run=' +
+              encodeURIComponent(runId),
+            Object.create({
+              method: 'POST',
+              body: 'inherited-body-' + runId,
+              headers: { 'x-demo-business': 'inherited-business-value' }
+            })
+          ).then(function (response) {
+            if (!response.ok) {
+              throw new Error('Inherited RequestInit echo failed')
+            }
+            return response.json()
+          })
+        }
+
+        function fetchIframeRequest() {
+          var iframe = document.createElement('iframe')
+          iframe.hidden = true
+          document.body.appendChild(iframe)
+          var request
+          try {
+            request = new iframe.contentWindow.Request(
+              location.origin + '/__demo/visitor-id/string-iframe?run=' +
+                encodeURIComponent(runId),
+              {
+                method: 'POST',
+                body: JSON.stringify({ source: 'iframe', runId: runId }),
+                headers: {
+                  authorization: 'Bearer iframe-demo-value',
+                  'x-demo-business': 'iframe-business-value',
+                  'content-type': 'application/json'
+                }
+              }
+            )
+          } catch (error) {
+            iframe.remove()
+            return Promise.reject(error)
+          }
+          var foreignRealm = !(request instanceof Request)
+          return fetch(request).then(function (response) {
+            if (!response.ok) {
+              throw new Error('Cross-iframe Request echo failed')
+            }
+            return response.json()
+          }).then(function (response) {
+            iframe.remove()
+            response.foreignRealm = foreignRealm
+            return response
+          }, function (error) {
+            iframe.remove()
+            throw error
+          })
+        }
+
+        function xhrRetryAfterNativeFailure() {
+          return new Promise(function (resolve, reject) {
+            var xhr = new XMLHttpRequest()
+            var firstSendError
+            xhr.addEventListener('load', function () {
+              if (xhr.status < 200 || xhr.status >= 300) {
+                reject(new Error('XHR retry echo failed with ' + xhr.status))
+                return
+              }
+              var response = JSON.parse(xhr.responseText)
+              response.firstSendError = firstSendError
+              resolve(response)
+            })
+            xhr.addEventListener('error', function () {
+              reject(new Error('XHR retry echo failed'))
+            })
+            xhr.addEventListener('timeout', function () {
+              reject(new Error('XHR retry echo timed out'))
+            })
+            xhr.timeout = 5000
+            xhr.open('POST', '/__demo/visitor-id/string-retry?run=' +
+              encodeURIComponent(runId))
+            xhr.setRequestHeader('x-demo-visitor-id', 'retry-caller-value')
+            try {
+              xhr.send(Symbol('invalid-xhr-body'))
+            } catch (error) {
+              firstSendError = error.name
+            }
+            if (firstSendError !== 'TypeError') {
+              xhr.abort()
+              reject(new Error('Native XHR send(Symbol) did not throw TypeError'))
+              return
+            }
+            xhr.setRequestHeader('x-demo-visitor-id', 'retry-after-failure-value')
+            xhr.send('retry-body-' + runId)
+          })
+        }
+
+        function xhrEcho(matcher, callerHeader, sendOnOpen) {
+          return new Promise(function (resolve, reject) {
+            var xhr = new XMLHttpRequest()
+            var sent = false
+            xhr.addEventListener('load', function () {
+              if (xhr.status < 200 || xhr.status >= 300) {
+                reject(new Error('XHR echo failed with ' + xhr.status))
+                return
+              }
+              resolve(JSON.parse(xhr.responseText))
+            })
+            xhr.addEventListener('error', function () {
+              reject(new Error('XHR echo failed'))
+            })
+            xhr.addEventListener('timeout', function () {
+              reject(new Error('XHR echo timed out'))
+            })
+            xhr.timeout = 5000
+            function send() {
+              sent = true
+              if (callerHeader) {
+                xhr.setRequestHeader('X-DEMO-VISITOR-ID', callerHeader)
+                xhr.setRequestHeader(
+                  'x-demo-visitor-id',
+                  callerHeader + '-duplicate'
+                )
+              }
+              xhr.send()
+            }
+            if (sendOnOpen) {
+              xhr.addEventListener('readystatechange', function () {
+                if (xhr.readyState === XMLHttpRequest.OPENED && !sent) {
+                  try {
+                    send()
+                  } catch (error) {
+                    reject(error)
+                  }
+                }
+              })
+            }
+            xhr.open(
+              'GET',
+              '/__demo/visitor-id/' +
+                matcher +
+                '?run=' +
+                encodeURIComponent(runId)
+            )
+            if (!sendOnOpen) {
+              send()
+            }
+          })
+        }
+
+        function verifyRequestCompatibility() {
+          return Promise.all([
+            fetchInheritedInit(),
+            xhrEcho('string-opened', undefined, true),
+            xhrEcho('string-opened-header', 'opened-caller-value', true),
+            fetchEcho('unmatched-trace-fetch'),
+            xhrEcho('unmatched-trace-xhr'),
+            fetchIframeRequest(),
+            xhrRetryAfterNativeFailure()
+          ]).then(function (responses) {
+            var evidence = result.requestEvidence
+            evidence.inheritedRequest = responses[0]
+            evidence.openedXhr = responses[1].visitorId
+            evidence.openedHeaderXhr = responses[2].visitorId
+            evidence.unmatchedTraceFetch = responses[3]
+            evidence.unmatchedTraceXhr = responses[4]
+            evidence.iframeRequest = responses[5]
+            evidence.xhrRetry = responses[6]
+            var expectedTraceId = zeroSampling ? null : 'custom-trace-visitor'
+            var expectedTraceMarker = zeroSampling ? null : 'custom-trace-ran'
+            evidence.requestCompatibilityConfirmed =
+              responses[0].method === 'POST' &&
+              responses[0].body === 'inherited-body-' + runId &&
+              responses[0].businessHeader === 'inherited-business-value' &&
+              responses[0].visitorId === evidence.stringFetch &&
+              evidence.openedXhr === evidence.stringFetch &&
+              evidence.openedHeaderXhr === evidence.stringFetch &&
+              responses[3].visitorId === expectedTraceId &&
+              responses[4].visitorId === expectedTraceId &&
+              responses[3].traceMarker === expectedTraceMarker &&
+              responses[4].traceMarker === expectedTraceMarker &&
+              responses[5].foreignRealm &&
+              responses[5].method === 'POST' &&
+              responses[5].body === JSON.stringify({ source: 'iframe', runId: runId }) &&
+              responses[5].authorizationPreserved === true &&
+              responses[5].businessHeader === 'iframe-business-value' &&
+              responses[5].contentType === 'application/json' &&
+              responses[5].visitorId === evidence.stringFetch &&
+              responses[6].firstSendError === 'TypeError' &&
+              responses[6].method === 'POST' &&
+              responses[6].body === 'retry-body-' + runId &&
+              responses[6].visitorId === evidence.stringFetch
+            if (!evidence.requestCompatibilityConfirmed) {
+              throw new Error('RequestInit, iframe Request, XHR retry/OPENED, or tracing compatibility failed')
+            }
+          })
+        }
+
+        function verifyUnmatchedXhrHeaderTiming() {
+          var callsBeforeHeader = delegatedVisitorHeaderCalls
+          return xhrEcho('unmatched-xhr', 'caller-unmatched-value').then(
+            function (response) {
+              return {
+                delegatedBeforeSend:
+                  delegatedVisitorHeaderCalls > callsBeforeHeader,
+                visitorId: response.visitorId
+              }
+            }
+          )
+        }
+
+        function verifyFailedOpenHeaderError() {
+          var xhr = new XMLHttpRequest()
+          var openFailed = false
+          var headerFailed = false
+          try {
+            xhr.open('GET', 'http://[')
+          } catch (error) {
+            openFailed = true
+          }
+          try {
+            xhr.setRequestHeader('x-demo-visitor-id', 'caller-value')
+          } catch (error) {
+            headerFailed = true
+          }
+          return openFailed && headerFailed
+        }
+
+        function pollLocalIntake(attempt) {
+          return fetch(
+            '/__demo/visitor-id-intake?since=' +
+              startedAt +
+              '&run=' +
+              encodeURIComponent(runId)
+          )
+            .then(function (response) {
+              return response.json()
+            })
+            .then(function (payload) {
+              result.intakeEvents = payload.events
+              var ids = payload.events.map(function (event) {
+                return event.visitorId
+              })
+              var hasInitial =
+                ids.indexOf(result.requestEvidence.stringFetch) !== -1
+              var hasRotated =
+                ids.indexOf(result.requestEvidence.functionFetch) !== -1
+              var hasLocalContexts = ['view', 'action', 'error'].every(
+                function (type) {
+                  return payload.events.some(function (event) {
+                    return event.measurement === type &&
+                      event.contextCase === type &&
+                      event.visitorId === result.requestEvidence.functionFetch
+                  })
+                }
+              )
+              var hasBufferedError = payload.events.some(function (event) {
+                return event.measurement === 'error' &&
+                  event.contextCase === 'buffered-error' &&
+                  event.visitorId === result.requestEvidence.stringFetch
+              })
+              if ((!hasInitial || !hasRotated || !hasLocalContexts || !hasBufferedError) && attempt < 20) {
+                return new Promise(function (resolve) {
+                  setTimeout(resolve, 250)
+                }).then(function () {
+                  return pollLocalIntake(attempt + 1)
+                })
+              }
+              return hasInitial && hasRotated && hasLocalContexts && hasBufferedError
+            })
+        }
+
+        function pollCn3Intake(attempt) {
+          var hasSuccessfulIntake = result.intakeStatuses.some(
+            function (statusCode) {
+              return statusCode >= 200 && statusCode < 300
+            }
+          )
+          if (hasSuccessfulIntake || attempt >= 40) {
+            return Promise.resolve(hasSuccessfulIntake)
+          }
+          return new Promise(function (resolve) {
+            setTimeout(resolve, 250)
+          }).then(function () {
+            return pollCn3Intake(attempt + 1)
+          })
+        }
+
+        function verifyZeroSampling() {
+          return new Promise(function (resolve) {
+            setTimeout(resolve, 1500)
+          })
+            .then(function () {
+              return fetch(
+                '/__demo/visitor-id-intake?since=' +
+                  startedAt +
+                  '&run=' +
+                  encodeURIComponent(runId)
+              )
+            })
+            .then(function (response) {
+              return response.json()
+            })
+            .then(function (payload) {
+              result.intakeEvents = payload.events
+              return (
+                result.intakeStatuses.length === 0 &&
+                result.intakeEvents.length === 0
+              )
+            })
+        }
+
+        function waitForInFlightResourceContext(attempt) {
+          if (zeroSampling) {
+            return Promise.resolve(true)
+          }
+          if (
+            result.requestEvidence.inFlightResourceContext ===
+            result.requestEvidence.inFlightFetch
+          ) {
+            return Promise.resolve(true)
+          }
+          if (attempt >= 40) {
+            return Promise.resolve(false)
+          }
+          return new Promise(function (resolve) {
+            setTimeout(resolve, 25)
+          }).then(function () {
+            return waitForInFlightResourceContext(attempt + 1)
+          })
+        }
+
+        function verifyLocalContexts(attempt) {
+          if (zeroSampling) {
+            return Promise.resolve(true)
+          }
+          var confirmed = ['view', 'action', 'error'].every(function (type) {
+            return result.contextEvidence.some(function (event) {
+              return event.type === type &&
+                event.visitorId === result.requestEvidence.functionFetch
+            })
+          })
+          if (confirmed || attempt >= 40) {
+            result.requestEvidence.localContextsConfirmed = confirmed
+            return Promise.resolve(confirmed)
+          }
+          return new Promise(function (resolve) {
+            setTimeout(resolve, 100)
+          }).then(function () {
+            return verifyLocalContexts(attempt + 1)
+          })
+        }
+
+        function verifyBufferedErrorContext(attempt) {
+          var evidence = result.requestEvidence
+          var confirmed = zeroSampling
+            ? evidence.bufferedErrorContext === undefined
+            : evidence.bufferedErrorContext === evidence.stringFetch
+          if (confirmed || attempt >= 40) {
+            evidence.bufferedErrorContextConfirmed = confirmed
+            return Promise.resolve(confirmed)
+          }
+          return new Promise(function (resolve) {
+            setTimeout(resolve, 100)
+          }).then(function () {
+            return verifyBufferedErrorContext(attempt + 1)
+          })
+        }
+
+        function runStorageRecovery(configuration) {
+          configuration.sessionSampleRate = 0
+          configuration.tracingSampleRate = 0
+          var evidenceKey = 'visitor-id-demo-recovery-evidence'
+          var report
+          if (params.get('recovery-stage') !== 'reload') {
+            var originalGetTime = Date.prototype.getTime
+            var now = Date.now()
+            try {
+              // Only init/reset share this clock tick; restore before any async work.
+              Date.prototype.getTime = function () { return now }
+              window.DATAFLUX_RUM.init(configuration)
+              var initialRecord = JSON.parse(sessionStorage.getItem('_gc_visitor_id'))
+              window.__visitorIdStorageRecovery.writable = true
+              window.DATAFLUX_RUM.resetVisitorId()
+              report = {
+                runId: runId,
+                initialRecord: initialRecord,
+                resetRecord: JSON.parse(localStorage.getItem('_gc_visitor_id')),
+                retainedSessionRecord: JSON.parse(sessionStorage.getItem('_gc_visitor_id')),
+                cleanupDenied: window.__visitorIdStorageRecovery.cleanupDenied,
+                resetId: window.DATAFLUX_RUM.getGlobalContext().visitor_id
+              }
+            } finally {
+              Date.prototype.getTime = originalGetTime
+            }
+            result.requestEvidence.storageRecovery = report
+            if (
+              !report.initialRecord || !report.resetRecord ||
+              !report.retainedSessionRecord || !report.cleanupDenied ||
+              report.initialRecord.createdAt !== report.resetRecord.createdAt ||
+              report.initialRecord.id !== report.retainedSessionRecord.id ||
+              !/^s[0-9a-f]{32}$/.test(report.initialRecord.id) ||
+              !/^p[0-9a-f]{32}$/.test(report.resetId) ||
+              report.resetRecord.id !== report.resetId
+            ) {
+              throw new Error('Storage recovery setup did not preserve equal-time records')
+            }
+            sessionStorage.setItem(evidenceKey, JSON.stringify(report))
+            var reloadUrl = new URL(location.href)
+            reloadUrl.searchParams.set('run', runId)
+            reloadUrl.searchParams.set('recovery-stage', 'reload')
+            location.replace(reloadUrl.href)
+            return
+          }
+          report = JSON.parse(sessionStorage.getItem(evidenceKey) || 'null')
+          if (!report || report.runId !== runId) {
+            throw new Error('Storage recovery evidence is missing; rerun without recovery-stage')
+          }
+          window.DATAFLUX_RUM.init(configuration)
+          report.restoredId = window.DATAFLUX_RUM.getGlobalContext().visitor_id
+          result.requestEvidence.storageRecovery = report
+          fetchEcho('string').then(function (response) {
+            report.requestId = response.visitorId
+            result.requestEvidence.stringFetch = report.initialRecord.id
+            result.requestEvidence.functionFetch = report.requestId
+            result.completed = true
+            result.passed = report.restoredId === report.resetId &&
+              report.requestId === report.resetId &&
+              report.initialRecord.id !== report.resetId
+            if (!result.passed) {
+              result.errors.push('Reload restored the pre-reset Visitor ID')
+            }
+            render()
+          }).catch(recordError)
+        }
+
+        function runReservedHeaderValidation(configuration) {
+          configuration.sessionSampleRate = 0
+          configuration.tracingSampleRate = 0
+          configuration.visitorId.header = 'x-rum-resource-id'
+          var initErrorCode
+          configuration.onInitError = function (error) { initErrorCode = error.code }
+          try {
+            window.DATAFLUX_RUM.init(configuration)
+          } finally {
+            window.__restoreVisitorIdConsole()
+          }
+          var evidence = (result.requestEvidence.reservedHeader = {
+            header: configuration.visitorId.header,
+            validationErrors: window.__visitorIdReservedHeaderErrors,
+            initErrorCode: initErrorCode,
+            visitorId: window.DATAFLUX_RUM.getGlobalContext().visitor_id || null
+          })
+          fetch('/__demo/visitor-id/string?run=' + encodeURIComponent(runId), {
+            headers: { 'x-rum-resource-id': 'reserved-caller-value' }
+          }).then(function (response) {
+            return response.json()
+          }).then(function (response) {
+            evidence.echoedHeader = response.sdkResourceHeader
+            result.completed = true
+            result.passed = evidence.initErrorCode === 'invalid_configuration' && !evidence.visitorId &&
+              evidence.validationErrors.some(function (message) {
+                return message.indexOf('SDK resource tracking headers') !== -1
+              }) && evidence.echoedHeader === 'reserved-caller-value'
+            if (!result.passed) {
+              result.errors.push('Reserved SDK header was not rejected cleanly')
+            }
+            render()
+          }).catch(recordError)
+        }
+
+        function run() {
+          if (!window.DATAFLUX_RUM) {
+            recordError(new Error('RUM bundle was not loaded; run npm run dev'))
+            return
+          }
+          if (useCn3 && !cn3ClientToken) {
+            recordError(
+              new Error(
+                'CN3 mode requires visitor-id-demo-client-token in sessionStorage'
+              )
+            )
+            return
+          }
+
+          var configuration = {
+            applicationId: result.applicationId,
+            datakitOrigin: useCn3 ? undefined : location.origin,
+            site: useCn3 ? 'https://cn3-rum-openway.guance.com' : undefined,
+            clientToken: cn3ClientToken,
+            service: result.service,
+            env: result.env,
+            version: '3.3.14-visitor-id-dev',
+            sessionSampleRate: zeroSampling ? 0 : 100,
+            sessionReplaySampleRate: 0,
+            tracingSampleRate: zeroSampling ? 0 : 100,
+            allowedTracingUrls: zeroSampling
+              ? [location.origin + '/__demo/visitor-id/']
+              : [location.origin + '/__demo/visitor-id/unmatched-trace'],
+            injectTraceHeader: function (context) {
+              if (context.url.indexOf('/unmatched-trace') !== -1) {
+                return {
+                  'x-demo-visitor-id': 'custom-trace-visitor',
+                  'x-demo-trace': 'custom-trace-ran'
+                }
+              }
+            },
+            sendContentTypeByJson: true,
+            visitorId: {
+              enabled: true,
+              header: 'x-demo-visitor-id',
+              match: [
+                location.origin + '/__demo/visitor-id/string',
+                /\/__demo\/visitor-id\/regexp(?:\?|$)/,
+                function (url) {
+                  return url.indexOf('/__demo/visitor-id/function') !== -1
+                },
+                'https://api.example.com'
+              ],
+              ttlHours: 24
+            },
+            beforeSend: function (event) {
+              event.context = Object.assign({}, event.context, {
+                visitor_id_demo_run_id: runId
+              })
+              if (
+                event.context.visitor_id &&
+                result.rumContexts.indexOf(event.context.visitor_id) === -1
+              ) {
+                result.rumContexts.push(event.context.visitor_id)
+              }
+              if (event.context.visitor_id_demo_context_case === event.type) {
+                result.contextEvidence.push({
+                  type: event.type,
+                  visitorId: event.context.visitor_id
+                })
+              }
+              if (event.type === 'error' &&
+                event.context.visitor_id_demo_context_case === 'buffered-error') {
+                result.requestEvidence.bufferedErrorContext =
+                  event.context.visitor_id
+              }
+              if (
+                event.type === 'resource' &&
+                event.resource &&
+                event.resource.url.indexOf('/string-delayed') !== -1
+              ) {
+                result.requestEvidence.inFlightResourceContext =
+                  event.context.visitor_id
+              }
+              render()
+              return true
+            }
+          }
+          if (storageRecovery || reservedHeader) {
+            try {
+              if (storageRecovery) {
+                runStorageRecovery(configuration)
+              } else {
+                runReservedHeaderValidation(configuration)
+              }
+            } catch (error) {
+              recordError(error)
+            }
+            return
+          }
+          window.DATAFLUX_RUM.addError(
+            new Error('visitor-id-buffered-before-init-' + runId),
+            {
+              visitor_id: 'caller-buffered-visitor',
+              visitor_id_demo_context_case: 'buffered-error'
+            }
+          )
+          window.DATAFLUX_RUM.init(configuration)
+
+          result.requestEvidence.callerFetchHeader = 'caller-fetch-value'
+          result.requestEvidence.callerXhrHeader = [
+            'caller-xhr-value',
+            'caller-xhr-value-duplicate'
+          ]
+
+          fetchEcho('string', result.requestEvidence.callerFetchHeader)
+            .then(function (firstFetch) {
+              result.requestEvidence.stringFetch = firstFetch.visitorId
+              result.requestEvidence.initialGlobalContext =
+                window.DATAFLUX_RUM.getGlobalContext().visitor_id
+              return xhrEcho(
+                'regexp',
+                result.requestEvidence.callerXhrHeader[0]
+              )
+            })
+            .then(function (regexpXhr) {
+              result.requestEvidence.regexpXhr = regexpXhr.visitorId
+              return fetchUrlEcho('https://api.example.com/orders')
+            })
+            .then(function (safeOrigin) {
+              result.requestEvidence.safeOrigin = safeOrigin.visitorId
+              return fetchUrlEcho(
+                'https://api.example.com.evil.test/orders'
+              )
+            })
+            .then(function (lookalikeOrigin) {
+              result.requestEvidence.lookalikeOrigin =
+                lookalikeOrigin.visitorId
+              return fetchEcho('unmatched')
+            })
+            .then(function (unmatched) {
+              result.requestEvidence.unmatched = unmatched.visitorId
+              return verifyUnmatchedXhrHeaderTiming()
+            })
+            .then(function (unmatchedXhr) {
+              result.requestEvidence.unmatchedXhr = unmatchedXhr
+              return verifyRequestCompatibility()
+            })
+            .then(function () {
+              return verifyBufferedErrorContext(0)
+            })
+            .then(function (bufferedErrorConfirmed) {
+              if (!bufferedErrorConfirmed) {
+                throw new Error('Pre-init buffered error did not receive the SDK Visitor ID')
+              }
+            })
+            .then(function () {
+              var unmatchedXhr = result.requestEvidence.unmatchedXhr
+              result.requestEvidence.failedOpenPreserved =
+                verifyFailedOpenHeaderError()
+              if (
+                !result.requestEvidence.stringFetch ||
+                result.requestEvidence.stringFetch !==
+                  result.requestEvidence.regexpXhr ||
+                result.requestEvidence.initialGlobalContext !==
+                  result.requestEvidence.stringFetch ||
+                result.requestEvidence.safeOrigin !==
+                  result.requestEvidence.stringFetch ||
+                result.requestEvidence.lookalikeOrigin !== null ||
+                result.requestEvidence.unmatched !== null ||
+                !unmatchedXhr.delegatedBeforeSend ||
+                unmatchedXhr.visitorId !==
+                  'caller-unmatched-value, caller-unmatched-value-duplicate' ||
+                !result.requestEvidence.failedOpenPreserved
+              ) {
+                throw new Error('Stable matching behavior is invalid')
+              }
+
+              var delayedRequest = fetchEcho(
+                'string-delayed',
+                undefined,
+                300
+              )
+              if (!zeroSampling) {
+                window.DATAFLUX_RUM.addAction('visitor-id-before-reset', {
+                  visitor_id_demo_run_id: runId
+                })
+              }
+              window.DATAFLUX_RUM.resetVisitorId()
+              return Promise.all([delayedRequest, fetchEcho('function')])
+            })
+            .then(function (responses) {
+              var delayedFetch = responses[0]
+              var functionFetch = responses[1]
+              result.requestEvidence.inFlightFetch = delayedFetch.visitorId
+              result.requestEvidence.functionFetch = functionFetch.visitorId
+              var globalVisitorId =
+                window.DATAFLUX_RUM.getGlobalContext().visitor_id
+              result.requestEvidence.globalContext = globalVisitorId
+              if (
+                !functionFetch.visitorId ||
+                functionFetch.visitorId ===
+                  result.requestEvidence.stringFetch ||
+                globalVisitorId !== functionFetch.visitorId ||
+                delayedFetch.visitorId !==
+                  result.requestEvidence.stringFetch
+              ) {
+                throw new Error(
+                  'Reset or global context synchronization failed'
+                )
+              }
+
+              return waitForInFlightResourceContext(0).then(
+                function (inFlightContextConfirmed) {
+                  result.requestEvidence.inFlightContextConfirmed =
+                    inFlightContextConfirmed
+                  if (!inFlightContextConfirmed) {
+                    throw new Error(
+                      'In-flight Resource context did not keep its request-time Visitor ID'
+                    )
+                  }
+                  if (!zeroSampling) {
+                    window.DATAFLUX_RUM.setViewContext({
+                      visitor_id: 'caller-view-visitor',
+                      visitor_id_demo_context_case: 'view'
+                    })
+                    window.DATAFLUX_RUM.addAction('visitor-id-after-reset', {
+                      visitor_id_demo_run_id: runId,
+                      visitor_id: 'caller-action-visitor',
+                      visitor_id_demo_context_case: 'action'
+                    })
+                    window.DATAFLUX_RUM.addError(
+                      new Error('visitor-id-local-context-' + runId),
+                      {
+                        visitor_id: 'caller-error-visitor',
+                        visitor_id_demo_context_case: 'error'
+                      }
+                    )
+                  }
+                  return verifyLocalContexts(0)
+                }
+              ).then(function (localContextsConfirmed) {
+                if (!localContextsConfirmed) {
+                  throw new Error('Local view/action/error contexts overwrote the SDK Visitor ID')
+                }
+                if (zeroSampling) {
+                  window.DATAFLUX_RUM.stopSession()
+                  window.dispatchEvent(new Event('beforeunload'))
+                  return verifyZeroSampling()
+                }
+                if (useCn3) {
+                  return pollCn3Intake(0)
+                }
+                window.DATAFLUX_RUM.stopSession()
+                window.dispatchEvent(new Event('beforeunload'))
+                return pollLocalIntake(0)
+              })
+            })
+            .then(function (intakeConfirmed) {
+              if (useCn3) {
+                window.DATAFLUX_RUM.stopSession()
+                window.dispatchEvent(new Event('beforeunload'))
+              }
+              var initialIdPattern = storageFallback
+                ? /^p[0-9a-f]{32}$/
+                : /^[ps][0-9a-f]{32}$/
+              var rotatedIdPattern = storageFallback
+                ? /^s[0-9a-f]{32}$/
+                : /^p[0-9a-f]{32}$/
+              var requestIdsAreValid =
+                initialIdPattern.test(result.requestEvidence.stringFetch) &&
+                rotatedIdPattern.test(result.requestEvidence.functionFetch)
+              var contextConfirmed = zeroSampling
+                ? result.rumContexts.length === 0
+                : result.rumContexts.indexOf(
+                    result.requestEvidence.stringFetch
+                  ) !== -1 &&
+                  result.rumContexts.indexOf(
+                    result.requestEvidence.functionFetch
+                  ) !== -1
+              result.completed = true
+              result.passed =
+                requestIdsAreValid &&
+                result.requestEvidence.stringFetch ===
+                  result.requestEvidence.regexpXhr &&
+                result.requestEvidence.unmatched === null &&
+                result.requestEvidence.functionFetch !==
+                  result.requestEvidence.stringFetch &&
+                result.requestEvidence.globalContext ===
+                  result.requestEvidence.functionFetch &&
+                result.requestEvidence.inFlightFetch ===
+                  result.requestEvidence.stringFetch &&
+                result.requestEvidence.unmatchedXhr.delegatedBeforeSend &&
+                result.requestEvidence.unmatchedXhr.visitorId ===
+                  'caller-unmatched-value, caller-unmatched-value-duplicate' &&
+                result.requestEvidence.failedOpenPreserved &&
+                result.requestEvidence.requestCompatibilityConfirmed &&
+                result.requestEvidence.bufferedErrorContextConfirmed &&
+                (!simulateMissingWeakSet ||
+                  result.compatibilitySimulation.weakSetMissingBeforeBundle) &&
+                (zeroSampling || result.requestEvidence.localContextsConfirmed) &&
+                result.requestEvidence.inFlightContextConfirmed &&
+                contextConfirmed &&
+                intakeConfirmed
+              render()
+            })
+            .catch(recordError)
+        }
+
+        function compatibilityQuery() {
+          return (slimBundle ? '&slim=1' : '') +
+            (simulateMissingWeakSet ? '&without-weakset=1' : '')
+        }
+
+        document.getElementById('run').addEventListener('click', function () {
+          if (storageRecovery || reservedHeader) {
+            location.href = location.pathname + '?run=' + Date.now() +
+              (storageRecovery ? '&storage-recovery=1' : '&reserved-header=1') +
+              compatibilityQuery()
+            return
+          }
+          var mode = useCn3 ? '&cn3=1' : ''
+          var sampling = zeroSampling ? '&zero-sampling=1' : ''
+          var storage = storageFallback ? '&storage-fallback=1' : ''
+          location.href =
+            location.pathname +
+            '?run=' +
+            encodeURIComponent(Date.now()) +
+            mode +
+            sampling +
+            storage +
+            compatibilityQuery()
+        })
+        document
+          .getElementById('sampling-mode')
+          .addEventListener('click', function () {
+            var sampling = zeroSampling ? '' : '&zero-sampling=1'
+            var storage = storageFallback ? '&storage-fallback=1' : ''
+            location.href =
+              location.pathname +
+              '?run=' +
+              encodeURIComponent(Date.now()) +
+              sampling +
+              storage +
+              compatibilityQuery()
+          })
+        document
+          .getElementById('storage-mode')
+          .addEventListener('click', function () {
+            var storage = storageFallback ? '' : '&storage-fallback=1'
+            var sampling = zeroSampling ? '&zero-sampling=1' : ''
+            location.href =
+              location.pathname +
+              '?run=' +
+              encodeURIComponent(Date.now()) +
+              sampling +
+              storage +
+              compatibilityQuery()
+          })
+
+        render()
+        run()
+      })()
+    </script>
+  </body>
+</html>

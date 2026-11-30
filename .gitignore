@@ -4,6 +4,7 @@ esm
 node_modules
 coverage
 .vscode
+.agents/
 .DS_Store
 
 lerna-debug.log
@@ -14,6 +15,9 @@ demo/node_modules
 config
 demo/*
 !demo/error-replay-smoke.html
+!demo/error-location-smoke.html
+!demo/visitor-id-smoke.html
+!demo/visitor-id-webview.html
 !demo/webgl-replay-game.html
 !demo/webgl-replay-game.css
 !demo/webgl-replay-game.js
@@ -23,3 +27,11 @@ demo/*
 !demo/websocket-cn3.html
 !demo/framework-demo.css
 !demo/framework-demo-runtime.js
+!demo/map-compat-smoke.html
+!demo/map-compat-smoke.js
+!demo/map-compat-frame.html
+!demo/map-compat-frame.js
+!demo/synthetics-smoke.html
+!demo/synthetics-smoke.js
+!demo/init-callbacks-smoke.html
+!demo/init-callbacks-smoke.js

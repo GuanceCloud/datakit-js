@@ -90,4 +90,16 @@ describe('storedContextManager', () => {
       id: 'initial'
     })
   })
+
+  it('discards reserved keys from stored, nested and individually assigned context', () => {
+    const key = buildStorageKey({}, 'rum', 'user')
+    localStorage.setItem(key, '{"constructor":"unused","tags":{"prototype":1,"__proto__":"unused","valid":2}}')
+    const manager = storeContextManager({}, createContextManager(), 'rum', 'user')
+    for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+      manager.setContextProperty(reserved, { value: 3 })
+    }
+    expect(manager.getContext()).toEqual({ tags: { valid: 2 } })
+    expect(JSON.parse(localStorage.getItem(key))).toEqual(manager.getContext())
+  })
+
 })

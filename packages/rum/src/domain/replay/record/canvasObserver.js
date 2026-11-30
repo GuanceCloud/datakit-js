@@ -13,7 +13,8 @@ import {
   isCanvasFrameBelowThreshold
 } from './canvasFrameSignature'
 import {
-  getReplayCanvasRecordingDecision
+  getReplayCanvasRecordingDecision,
+  isCanvasPrivate
 } from './canvasContext'
 
 var DEFAULT_ENCODED_DATA_URL_CACHE_MAX_CHARACTERS = 1024 * 1024
@@ -401,6 +402,9 @@ export function createCanvasObserver(options) {
             canvas.height !== replayTargetHeight
           ) {
             return createSnapshotFailureResult('resized_during_snapshot')
+          }
+          if (isCanvasPrivate(canvas, configuration)) {
+            return createSnapshotFailureResult('rejected_by_should_record_canvas')
           }
           if (!isNodeActive(canvas)) {
             return createSnapshotFailureResult('not_serialized')

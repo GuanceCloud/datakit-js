@@ -198,6 +198,36 @@ describe('resourceUtils', () => {
     })
   })
 
+  it('retains exposed timings when another phase is missing or invalid', () => {
+    const details = computePerformanceResourceDetails({
+      startTime: 10, fetchStart: 12, requestStart: 24, responseStart: 29, responseEnd: 44,
+      redirectStart: 10, redirectEnd: 12, connectStart: 22, connectEnd: 19,
+      renderBlockingStatus: 'non-blocking'
+    })
+    expect(details.firstbyte).toBe(5000000)
+    expect(details.downloadTime).toEqual({ start: 19000000, duration: 15000000 })
+    expect(details.redirectTime).toEqual({ start: 0, duration: 2000000 })
+    expect(details.tcp).toBeUndefined()
+    expect(details.dnsTime).toBeUndefined()
+    expect(computePerformanceResourceDetails({ startTime: 0, redirectStart: 0, redirectEnd: 4 }).redirect)
+      .toBe(4000000)
+    expect(computePerformanceResourceDetails({
+      startTime: 10, fetchStart: 10, requestStart: 0, responseStart: 0, responseEnd: 44,
+      renderBlockingStatus: 'non-blocking'
+    })).toEqual({ renderBlockingStatus: 'non-blocking' })
+  })
+
+  it('preserves visible bytes and legitimate zeroes on cached, rounded and restricted timings', () => {
+    const sizes = { decodedBodySize: 40, encodedBodySize: 12, transferSize: 0 }
+    for (const responseStart of [0, 10]) {
+      expect(computeResourceEntrySize({ startTime: 10, responseStart, ...sizes }))
+        .toEqual({ size: 40, ...sizes })
+    }
+    const zeros = { decodedBodySize: 0, encodedBodySize: 0, transferSize: 0 }
+    expect(computeResourceEntrySize({ startTime: 10, responseStart: 10, ...zeros }).size).toBe(0)
+    expect(computeResourceEntrySize({ startTime: 10, responseStart: 0, ...zeros }).size).toBeUndefined()
+  })
+
   it('should compute resource sizes and filter allowed request urls', () => {
     expect(
       computeResourceEntrySize({
@@ -253,4 +283,20 @@ describe('resourceUtils', () => {
     expect(isLongDataUrl(longDataUrl)).toBeTrue()
     expect(sanitizeDataUrl(longDataUrl)).toBe('data:text/plain;base64,[...]')
   })
+
+  it('keeps only a bounded data URL header across case variants and malformed values', () => {
+    const body = 'x'.repeat(24_001)
+    for (const [url, expected] of [
+      ['DATA:text/plain,' + body + ',tail', 'DATA:text/plain,[...]'],
+      [' \t\r\ndAtA:text/plain,' + body, 'dAtA:text/plain,[...]'],
+      [' '.repeat(300) + 'data:text/plain,' + body, 'data:[...]'],
+      ['Data:' + body, 'data:[...]'],
+      ['data:' + body + ',tail', 'data:[...]']
+    ]) {
+      expect(isLongDataUrl(url)).toBeTrue()
+      expect(sanitizeDataUrl(url)).toBe(expected)
+    }
+    expect(sanitizeDataUrl(' https://example.test/data:' + body)).toBe(' https://example.test/data:' + body)
+  })
+
 })

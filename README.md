@@ -126,6 +126,34 @@ Add the script to your HTML file:
 </script>
 ```
 
+## Initialization results
+
+RUM and RUM Slim accept initialization callbacks, including with remote configuration:
+
+```js
+datafluxRum.init({
+  applicationId: '<APPLICATION_ID>',
+  datakitOrigin: 'https://datakit.example.com',
+  remoteConfiguration: true,
+  onInitSuccess(result) {
+    console.log('RUM is ready', result.remoteConfiguration)
+  },
+  onInitError(error) {
+    console.error(error.code, error.message)
+  }
+})
+```
+
+Remote request failures fall back to local configuration; successful initialization
+reports `'fallback'` and `remoteConfigurationError`. Other states are `'disabled'`
+and `'applied'`. Callbacks can run synchronously. With manual views, call
+`startView()` inside the success callback if desired. `init()` returns `undefined`;
+`onReady()` only indicates API availability. Success does not confirm event delivery.
+
+See the [English reference](docs/rum/app-access.md#initialization-result) or
+[中文说明](docs/rum/app-access.zh.md#initialization-result) for timing, Worker readiness,
+error codes, retry behavior, and TypeScript types.
+
 ## Custom Data TAG Addition
 
 Use the `setGlobalContextProperty` or `setGlobalContext` API to add extra TAGs to all RUM events [Add custom tag](./docs/rum/custom-sdk/add-additional-tag.md).
@@ -266,6 +294,26 @@ Run the local demo server:
 ```bash
 npm run dev
 ```
+
+### Exercise Initialization Callbacks
+
+Build the production bundles before starting the demo server:
+
+```bash
+npm run build --workspace @cloudcare/browser-rum --workspace @cloudcare/browser-rum-slim
+npm run dev
+```
+
+Open `http://localhost:8082/init-callbacks-smoke.html?case=remote-applied`, then run
+`runInitCallbacksSmoke()` in the browser console. Add `bundle=rum-slim`, `manual=1`,
+or `privacy=allow`, `privacy=mask-user-input`, or `privacy=mask` to cover variants.
+Other cases include `local`, `remote-http`, `remote-invalid`, `remote-content`,
+`remote-network`, `remote-timeout`, `remote-validation`, `invalid-config`,
+`invalid-plugins`, `storage-unavailable`, `duplicate`, `callback-throws`, `bridge`,
+`worker-error`, `worker-timeout`, and `cached-fetch` (a cached Fetch request after
+the compression Worker handshake). Worker cases apply to full RUM. Reload between
+cases. Local intake 204 responses only verify the demo path; CN3 persistence must
+be checked separately with the corresponding run and View IDs.
 
 ### Run Unit Tests
 

@@ -54,7 +54,10 @@ describe('replay/record/mutationObserver', () => {
     }
   }
 
+  let originalBodyNodes
+
   beforeEach(() => {
+    originalBodyNodes = Array.from(document.body.childNodes)
     OriginalMutationObserver = window.MutationObserver
     originalRequestIdleCallback = window.requestIdleCallback
     originalCancelIdleCallback = window.cancelIdleCallback
@@ -88,6 +91,11 @@ describe('replay/record/mutationObserver', () => {
     })
     window.requestIdleCallback = originalRequestIdleCallback
     window.cancelIdleCallback = originalCancelIdleCallback
+    // Large mutation fixtures must not become part of another suite's Replay
+    // baseline: that makes forced-session tests depend on Jasmine's seed.
+    Array.from(document.body.childNodes).forEach((node) => {
+      if (originalBodyNodes.indexOf(node) === -1) node.remove()
+    })
   })
 
   it('should estimate fallback and tracked mutation payload entries consistently', () => {
@@ -574,6 +582,43 @@ describe('replay/record/mutationObserver', () => {
       observer.flush()
     }).not.toThrow()
     expect(removeShadowRoot).toHaveBeenCalledWith(shadowRoot)
+  })
+
+  it('omits masked option selection mutations and reports the live state in allow mode', () => {
+    const select = document.createElement('select')
+    select.multiple = true
+    const option = document.createElement('option')
+    select.appendChild(option)
+    document.body.appendChild(select)
+    markSerializedAncestors(option, 30)
+    for (const [level, maskOption] of [
+      [NodePrivacyLevel.MASK_USER_INPUT, false],
+      [NodePrivacyLevel.MASK, false],
+      [NodePrivacyLevel.ALLOW, true],
+      [NodePrivacyLevel.ALLOW, false]
+    ]) {
+      const callback = jasmine.createSpy('mutation')
+      const observer = startMutationObserver(callback, {
+        defaultPrivacyLevel: level,
+        shouldMaskNode: node => maskOption && node === option
+      }, {}, select)
+      option.defaultSelected = true
+      for (const selected of [true, false]) {
+        option.selected = selected
+        expect(option.selected).toBe(selected)
+        observedCallback([{ type: 'attributes', target: option, attributeName: 'selected', oldValue: null }])
+        observer.flush()
+        if (level === NodePrivacyLevel.ALLOW && !maskOption) {
+          expect(callback.calls.mostRecent().args[0].attributes).toEqual([
+            { id: 30, attributes: { selected: selected ? '' : null } }
+          ])
+        } else {
+          expect(callback).not.toHaveBeenCalled()
+        }
+        callback.calls.reset()
+      }
+      observer.stop()
+    }
   })
 
   it('should skip attribute and text mutations for nodes serialized by a childList mutation', () => {

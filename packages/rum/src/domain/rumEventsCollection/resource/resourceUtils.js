@@ -173,69 +173,51 @@ export function isCacheHit(entry) {
 }
 
 export function computePerformanceResourceDetails(entry) {
-  if (!hasValidResourceEntryTimings(entry)) {
-    return undefined
+  const {
+    startTime, fetchStart, domainLookupStart, domainLookupEnd,
+    connectStart, connectEnd, secureConnectionStart,
+    requestStart, responseStart, responseEnd, redirectStart, redirectEnd
+  } = entry
+  const details = {}
+  // The browser exposes each phase independently. A zero or unavailable
+  // timestamp must not erase valid measurements from a different phase.
+  if (validPhase(startTime, requestStart, responseStart)) {
+    details.firstByteTime = formatTiming(startTime, requestStart, responseStart)
+    details.firstbyte = details.firstByteTime.duration
+    if (responseStart <= preferredNow()) details.ttfb = details.firstbyte
   }
-
-  var startTime = entry.startTime,
-    fetchStart = entry.fetchStart,
-    redirectStart = entry.redirectStart,
-    redirectEnd = entry.redirectEnd,
-    domainLookupStart = entry.domainLookupStart,
-    domainLookupEnd = entry.domainLookupEnd,
-    connectStart = entry.connectStart,
-    secureConnectionStart = entry.secureConnectionStart,
-    connectEnd = entry.connectEnd,
-    requestStart = entry.requestStart,
-    responseStart = entry.responseStart,
-    responseEnd = entry.responseEnd
-  var details = {
-    firstbyte: msToNs(responseStart - requestStart),
-    trans: msToNs(responseEnd - responseStart),
-    downloadTime: formatTiming(startTime, responseStart, responseEnd),
-    firstByteTime: formatTiming(startTime, requestStart, responseStart)
+  if (validPhase(startTime, responseStart, responseEnd)) {
+    details.downloadTime = formatTiming(startTime, responseStart, responseEnd)
+    details.trans = details.downloadTime.duration
   }
-  if (responseStart > 0 && responseStart <= preferredNow()) {
-    details.ttfb = msToNs(responseStart - requestStart)
-  }
-  // Make sure a connection occurred
-  if (connectEnd !== fetchStart) {
-    details.tcp = msToNs(connectEnd - connectStart)
+  if (connectEnd !== fetchStart && validPhase(startTime, connectStart, connectEnd)) {
     details.connectTime = formatTiming(startTime, connectStart, connectEnd)
-    // Make sure a secure connection occurred
-    if (areInOrder(connectStart, secureConnectionStart, connectEnd)) {
-      details.ssl = msToNs(connectEnd - secureConnectionStart)
-      details.sslTime = formatTiming(
-        startTime,
-        secureConnectionStart,
-        connectEnd
-      )
+    details.tcp = details.connectTime.duration
+    if (validPhase(connectStart, secureConnectionStart, connectEnd)) {
+      details.sslTime = formatTiming(startTime, secureConnectionStart, connectEnd)
+      details.ssl = details.sslTime.duration
     }
   }
-
-  // Make sure a domain lookup occurred
-  if (domainLookupEnd !== fetchStart) {
-    details.dns = msToNs(domainLookupEnd - domainLookupStart)
-    details.dnsTime = formatTiming(
-      startTime,
-      domainLookupStart,
-      domainLookupEnd
-    )
+  if (domainLookupEnd !== fetchStart && validPhase(startTime, domainLookupStart, domainLookupEnd)) {
+    details.dnsTime = formatTiming(startTime, domainLookupStart, domainLookupEnd)
+    details.dns = details.dnsTime.duration
   }
-
-  if (hasRedirection(entry)) {
-    details.redirect = msToNs(redirectEnd - redirectStart)
+  if (hasRedirection(entry) && startTime <= redirectStart && redirectStart <= redirectEnd) {
     details.redirectTime = formatTiming(startTime, redirectStart, redirectEnd)
+    details.redirect = details.redirectTime.duration
   }
-  // renderBlockstatus
-  if (entry.renderBlockingStatus) {
-    details.renderBlockingStatus = entry.renderBlockingStatus
-  }
+  if (entry.renderBlockingStatus) details.renderBlockingStatus = entry.renderBlockingStatus
   return details
 }
+
+function validPhase(origin, start, end) {
+  return start > 0 && origin <= start && start <= end && end < Infinity
+}
+
 export function hasValidResourceEntryDuration(entry) {
   return entry.duration >= 0
 }
+
 export function hasValidResourceEntryTimings(entry) {
   var areCommonTimingsInOrder = areInOrder(
     entry.startTime,
@@ -271,21 +253,16 @@ function formatTiming(origin, start, end) {
 }
 
 export function computeResourceEntrySize(entry) {
-  // Make sure a request actually occurred
-  if (entry.startTime < entry.responseStart) {
+  // A cached response may have identical timestamps. Positive byte counts
+  // are independently exposed even when detailed timings are restricted.
+  if ((entry.responseStart > 0 && entry.startTime <= entry.responseStart) ||
+      entry.transferSize > 0 || entry.encodedBodySize > 0 || entry.decodedBodySize > 0) {
     return {
       size: entry.decodedBodySize,
       encodedBodySize: entry.encodedBodySize,
       decodedBodySize: entry.decodedBodySize,
       transferSize: entry.transferSize
     }
-    // return {
-    //   size: entry.decodedBodySize,
-    //   encodeSize:
-    //     Number.MAX_SAFE_INTEGER < entry.encodedBodySize
-    //       ? 0
-    //       : entry.encodedBodySize // max safe interger
-    // }
   }
   return {
     size: undefined,
@@ -299,19 +276,14 @@ export function isAllowedRequestUrl(configuration, url) {
   return url && !isIntakeRequest(url, configuration)
 }
 
-var DATA_URL_REGEX = /data:(.+)?(;base64)?,/g
+var MAX_DATA_URL_HEADER_LENGTH = 256
 export var MAX_ATTRIBUTE_VALUE_CHAR_LENGTH = 24_000
 export function isLongDataUrl(url) {
-  if (url.length <= MAX_ATTRIBUTE_VALUE_CHAR_LENGTH) {
-    return false
-  } else if (url.substring(0, 5) === 'data:') {
-    // Avoid String.match RangeError: Maximum call stack size exceeded
-    url = url.substring(0, MAX_ATTRIBUTE_VALUE_CHAR_LENGTH)
-    return true
-  }
-  return false
+  return typeof url === 'string' && url.length > MAX_ATTRIBUTE_VALUE_CHAR_LENGTH && /^[\x00-\x20]*data:/i.test(url)
 }
 
 export function sanitizeDataUrl(url) {
-  return url.match(DATA_URL_REGEX)[0] + '[...]'
+  if (!isLongDataUrl(url)) return url
+  var header = /data:[^,]*,/i.exec(url.slice(0, MAX_DATA_URL_HEADER_LENGTH + 1))
+  return (header ? header[0] : 'data:') + '[...]'
 }

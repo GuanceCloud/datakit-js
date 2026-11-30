@@ -792,6 +792,11 @@
           if (typeof window.__shadowActionDemoRecordRequest === 'function') {
             window.__shadowActionDemoRecordRequest(request)
           }
+          if (
+            typeof window.__actionNamePrivacyDemoRecordRequest === 'function'
+          ) {
+            window.__actionNamePrivacyDemoRecordRequest(request)
+          }
         }
 
         if (window.fetch) {
@@ -881,6 +886,12 @@
       })(window, document, 'script', './dataflux-rum.js', 'DATAFLUX_RUM')
       window.DATAFLUX_RUM.onReady(() => {
         const startDemoRum = () => {
+        const actionNamePrivacyMode = new URLSearchParams(
+          window.location.search
+        ).get('actionNamePrivacy')
+        const isActionNamePrivacyDemo =
+          actionNamePrivacyMode === 'enabled' ||
+          actionNamePrivacyMode === 'disabled'
         const replayCanvasMode =
           window.localStorage.getItem('demoReplayCanvasMode') || 'auto'
         const replayCanvasScheduler =
@@ -897,13 +908,19 @@
           applicationId: 'test_dcl',
           site: 'https://cn3-rum-openway.guance.com',
           clientToken: 'b806cd20126446c4848605cb254f92ed',
-          service: 'browser',
+          service: isActionNamePrivacyDemo
+            ? 'browser-action-name-privacy-demo'
+            : 'browser',
           env: 'production',
           version: '1.0.0',
           sessionSampleRate: 100,
           traceType: 'ddtrace',
           sessionReplaySampleRate: 70,
           trackInteractions: true,
+          enablePrivacyForActionName: actionNamePrivacyMode === 'enabled',
+          actionNameAttribute: isActionNamePrivacyDemo
+            ? 'data-demo-action-name'
+            : undefined,
           //   workerUrl: 'http://localhost:8082/worker.js',
           compressIntakeRequests: true,
           telemetryEnabled: true,
@@ -920,6 +937,13 @@
               : undefined,
 
           beforeSend: function (event, context) {
+            if (
+              event.type === 'action' &&
+              window.__actionNamePrivacyDemo &&
+              typeof window.__actionNamePrivacyDemo.recordAction === 'function'
+            ) {
+              window.__actionNamePrivacyDemo.recordAction(event)
+            }
             if (
               event.type === 'action' &&
               window.__shadowActionDemo &&
@@ -6802,6 +6826,328 @@ async function runMainCanvasVisibilityBenchmark(mode, scheduler) {
       }
       init()
       renderLastCanvasReplayEvent()
+    </script>
+    <section
+      id="action-name-privacy-demo"
+      class="demo-section demo-section--dom"
+      hidden
+    >
+      <h2>Action name privacy · Demo + CN3 acceptance</h2>
+      <p>
+        Mode: <strong id="action-privacy-mode">unknown</strong> · Run:
+        <code id="action-privacy-run-id">unknown</code>
+      </p>
+      <p>
+        Open this page with <code>?actionNamePrivacy=enabled</code> for privacy
+        behavior, then with <code>?actionNamePrivacy=disabled</code> for the
+        default compatibility behavior.
+      </p>
+      <div id="action-privacy-enabled-cases" class="demo-copy-row">
+        <button
+          type="button"
+          data-testid="action-privacy-allow"
+          data-action-privacy-case="allow"
+        >
+          Privacy allow public
+        </button>
+        <button
+          type="button"
+          data-testid="action-privacy-mask"
+          data-action-privacy-case="mask"
+          data-gc-privacy="mask"
+        >
+          Private customer 42
+        </button>
+        <input
+          type="text"
+          data-testid="action-privacy-mask-user-input"
+          data-action-privacy-case="mask-user-input"
+          data-gc-privacy="mask-user-input"
+          placeholder="Private account input 42"
+        />
+        <button
+          type="button"
+          data-testid="action-privacy-hidden"
+          data-action-privacy-case="hidden"
+          data-gc-privacy="hidden"
+          data-guance-action-name="Hidden explicit action"
+        >
+          Hidden private action 42
+        </button>
+        <button
+          type="button"
+          data-testid="action-privacy-masked-descendant"
+          data-action-privacy-case="masked-descendant"
+        >
+          Open public account
+          <span data-gc-privacy="mask">Private customer 42</span>
+        </button>
+        <button
+          type="button"
+          data-testid="action-privacy-explicit-default"
+          data-action-privacy-case="explicit-default"
+          data-gc-privacy="mask"
+          data-guance-action-name="Explicit safe action"
+        >
+          Private default explicit 42
+        </button>
+        <button
+          type="button"
+          data-testid="action-privacy-explicit-custom"
+          data-action-privacy-case="explicit-custom"
+          data-gc-privacy="mask"
+          data-demo-action-name="Custom safe action"
+        >
+          Private custom explicit 42
+        </button>
+        <span
+          data-testid="action-privacy-masked-ancestor"
+          data-action-privacy-case="masked-ancestor"
+          data-gc-privacy="allow"
+          class="demo-button-like"
+          style="display: inline-block; width: 140px; min-height: 40px; border: 1px solid #8aa0b8; border-radius: 10px; cursor: pointer"
+        ></span>
+      </div>
+      <div id="action-privacy-disabled-cases" class="demo-copy-row">
+        <button
+          type="button"
+          data-testid="action-privacy-disabled-legacy"
+          data-action-privacy-case="disabled-legacy"
+          data-gc-privacy="mask"
+        >
+          Legacy private customer 42
+        </button>
+      </div>
+      <div id="action-privacy-shadow-cases" class="demo-copy-row"></div>
+      <div id="action-privacy-results" class="demo-status-grid"></div>
+      <pre id="action-privacy-output" class="demo-output">No Action privacy case executed yet.</pre>
+    </section>
+    <script>
+      ;(function () {
+        var params = new URLSearchParams(window.location.search)
+        var mode = params.get('actionNamePrivacy')
+        if (mode !== 'enabled' && mode !== 'disabled') {
+          return
+        }
+
+        var runId =
+          params.get('actionPrivacyRun') ||
+          'action-privacy-' + mode + '-' + Date.now()
+        var expectedCases = {
+          allow: 'Privacy allow public',
+          mask: 'Masked Element',
+          'mask-user-input': 'Masked Element',
+          hidden: null,
+          'masked-descendant': 'Open public account',
+          'explicit-default': 'Explicit safe action',
+          'explicit-custom': 'Custom safe action',
+          'masked-ancestor': 'Masked Element',
+          'shadow-mask': 'Masked Element',
+          'cross-realm-mask': 'Masked Element',
+          'disabled-legacy': 'Legacy private customer 42'
+        }
+        var activeCase
+        var hiddenTimer
+        var pendingUploads = []
+        var state = (window.__actionNamePrivacyDemo = {
+          mode: mode,
+          runId: runId,
+          results: {},
+          requests: [],
+          recordAction: recordAction
+        })
+
+        function relevantCaseIds() {
+          return mode === 'enabled'
+            ? [
+                'allow',
+                'mask',
+                'mask-user-input',
+                'hidden',
+                'masked-descendant',
+                'explicit-default',
+                'explicit-custom',
+                'masked-ancestor',
+                'shadow-mask',
+                'cross-realm-mask'
+              ]
+            : ['disabled-legacy']
+        }
+
+        function render() {
+          document.getElementById('action-name-privacy-demo').hidden = false
+          document.getElementById('action-privacy-mode').textContent = mode
+          document.getElementById('action-privacy-run-id').textContent = runId
+          document.getElementById('action-privacy-enabled-cases').hidden =
+            mode !== 'enabled'
+          document.getElementById('action-privacy-shadow-cases').hidden =
+            mode !== 'enabled'
+          document.getElementById('action-privacy-disabled-cases').hidden =
+            mode !== 'disabled'
+          var results = document.getElementById('action-privacy-results')
+          results.innerHTML = relevantCaseIds()
+            .map(function (caseId) {
+              var result = state.results[caseId]
+              return (
+                '<div><strong>' +
+                caseId +
+                '</strong>: ' +
+                (result ? result.status : 'not run') +
+                '</div>'
+              )
+            })
+            .join('')
+          document.getElementById('action-privacy-output').textContent =
+            JSON.stringify(state, null, 2)
+        }
+
+        function markClicked(caseId) {
+          window.clearTimeout(hiddenTimer)
+          activeCase = caseId
+          state.results[caseId] = {
+            expectedName: expectedCases[caseId],
+            status: 'waiting for Action beforeSend',
+            clickedAt: new Date().toISOString()
+          }
+          if (expectedCases[caseId] === null) {
+            hiddenTimer = window.setTimeout(function () {
+              if (activeCase === caseId) {
+                state.results[caseId].status =
+                  'passed: no automatic Action was collected'
+                state.results[caseId].passed = true
+                activeCase = undefined
+                render()
+              }
+            }, 1800)
+          }
+          render()
+        }
+
+        function recordAction(event) {
+          if (!activeCase) {
+            return
+          }
+          var caseId = activeCase
+          var actionName =
+            event.action && event.action.target && event.action.target.name
+          var selector =
+            event._gc &&
+            event._gc.action &&
+            event._gc.action.target &&
+            event._gc.action.target.selector
+          var expectedName = expectedCases[caseId]
+          window.clearTimeout(hiddenTimer)
+          event.context = Object.assign({}, event.context, {
+            action_name_privacy_demo_run_id: runId,
+            action_name_privacy_demo_case: caseId,
+            action_name_privacy_demo_mode: mode
+          })
+          state.results[caseId] = Object.assign({}, state.results[caseId], {
+            actionName: actionName,
+            selector: selector,
+            capturedAt: new Date().toISOString(),
+            passed: expectedName !== null && actionName === expectedName,
+            status:
+              expectedName === null
+                ? 'failed: hidden target created an Action'
+                : actionName === expectedName
+                  ? 'passed locally; waiting for CN3 intake 2xx'
+                  : 'failed: expected ' + expectedName + ', got ' + actionName
+          })
+          if (expectedName !== null) {
+            pendingUploads.push(caseId)
+          }
+          activeCase = undefined
+          render()
+        }
+
+        window.__actionNamePrivacyDemoRecordRequest = function (request) {
+          state.requests.push(request)
+          if (request.kind !== 'event' || request.success !== true) {
+            render()
+            return
+          }
+          pendingUploads.splice(0).forEach(function (caseId) {
+            var result = state.results[caseId]
+            result.intakeStatus = request.status
+            result.intakeTimestamp = request.timestamp
+            if (result.passed) {
+              result.status =
+                'passed locally; CN3 event intake HTTP ' + request.status
+            }
+          })
+          render()
+        }
+
+        window.addEventListener(
+          'pointerdown',
+          function (event) {
+            var path =
+              typeof event.composedPath === 'function'
+                ? event.composedPath()
+                : [event.target]
+            var caseElement = path.find(function (node) {
+              return node && node.getAttribute && node.getAttribute('data-action-privacy-case')
+            })
+            if (caseElement) {
+              markClicked(caseElement.getAttribute('data-action-privacy-case'))
+            }
+          },
+          true
+        )
+
+        var maskedAncestor = document.querySelector(
+          '[data-testid="action-privacy-masked-ancestor"]'
+        )
+        var maskedParent = document.createElement('span')
+        maskedParent.setAttribute('data-gc-privacy', 'mask')
+        maskedParent.setAttribute('aria-label', 'Private ancestor label 42')
+        maskedAncestor.parentNode.insertBefore(maskedParent, maskedAncestor)
+        maskedParent.appendChild(maskedAncestor)
+
+        var shadowHost = document.createElement('span')
+        shadowHost.setAttribute('data-testid', 'action-privacy-shadow-host')
+        var shadowRoot = shadowHost.attachShadow({ mode: 'open' })
+        var shadowButton = document.createElement('button')
+        shadowButton.type = 'button'
+        shadowButton.textContent = 'Private shadow action 42'
+        shadowButton.setAttribute('data-testid', 'action-privacy-shadow-mask')
+        shadowButton.setAttribute('data-action-privacy-case', 'shadow-mask')
+        shadowButton.setAttribute('data-gc-privacy', 'mask')
+        shadowRoot.appendChild(shadowButton)
+        document.getElementById('action-privacy-shadow-cases').appendChild(shadowHost)
+
+        var realmFrame = document.createElement('iframe')
+        realmFrame.hidden = true
+        realmFrame.srcdoc = '<!doctype html><html><body></body></html>'
+        realmFrame.addEventListener('load', function () {
+          var realmHost = document.createElement('span')
+          realmHost.setAttribute('data-testid', 'action-privacy-cross-realm-host')
+          var realmRoot = realmHost.attachShadow({ mode: 'open' })
+          var foreignButton = realmFrame.contentDocument.createElement('button')
+          foreignButton.type = 'button'
+          foreignButton.textContent = 'Private cross realm action 42'
+          foreignButton.setAttribute(
+            'data-testid',
+            'action-privacy-cross-realm-mask'
+          )
+          foreignButton.setAttribute(
+            'data-action-privacy-case',
+            'cross-realm-mask'
+          )
+          foreignButton.setAttribute('data-gc-privacy', 'mask')
+          foreignButton.addEventListener('pointerdown', function () {
+            markClicked('cross-realm-mask')
+          })
+          realmRoot.appendChild(foreignButton)
+          document
+            .getElementById('action-privacy-shadow-cases')
+            .appendChild(realmHost)
+          render()
+        })
+        document.body.appendChild(realmFrame)
+        render()
+      })()
     </script>
   </body>
 </html>

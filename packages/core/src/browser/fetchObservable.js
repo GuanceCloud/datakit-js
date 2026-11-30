@@ -2,9 +2,26 @@ import { instrumentMethod } from '../helper/instrumentMethod'
 import { Observable } from '../helper/observable'
 import { clocksNow, assign } from '../helper/tools'
 import { monitor } from '../helper/monitor'
-import { normalizeUrl } from '../helper/urlPolyfill'
+import { buildUrl } from '../helper/urlPolyfill'
 
 var fetchObservable
+
+export function isRequest(input) {
+  if (typeof Request === 'undefined' || !input || typeof input !== 'object') {
+    return false
+  }
+  if (input instanceof Request) {
+    return true
+  }
+  try {
+    // A native getter checks the Request's internal brand across iframe realms.
+    // Unlike toStringTag or duck typing, this does not trust caller properties.
+    Object.getOwnPropertyDescriptor(Request.prototype, 'url').get.call(input)
+    return true
+  } catch (error) {
+    return false
+  }
+}
 
 export function initFetchObservable() {
   if (!fetchObservable) {
@@ -41,14 +58,10 @@ function beforeSend(params, observable) {
   var handlingStack = params.handlingStack
   var input = parameters[0]
   var init = parameters[1]
-  //   var method =
-  //       (init && init.method) || (input instanceof Request && input.method) || 'GET'
-  //     const methodFromParams =
-  //       (init && init.method) || (input instanceof Request && input.method)
-  //     const method = methodFromParams ? methodFromParams.toUpperCase() : 'GET'
+  var requestInput = isRequest(input)
   var methodFromParams = init && init.method
 
-  if (methodFromParams === undefined && input instanceof Request) {
+  if (methodFromParams === undefined && requestInput) {
     methodFromParams = input.method
   }
 
@@ -56,7 +69,9 @@ function beforeSend(params, observable) {
     methodFromParams !== undefined
       ? String(methodFromParams).toUpperCase()
       : 'GET'
-  var url = input instanceof Request ? input.url : normalizeUrl(String(input))
+  var url = requestInput
+    ? input.url
+    : buildUrl(String(input), document.baseURI || location.href).href
 
   var startClocks = clocksNow()
 
@@ -80,32 +95,26 @@ function beforeSend(params, observable) {
 
 function afterSend(observable, responsePromise, startContext) {
   var context = startContext
+  // The caller can reuse RequestInit as soon as fetch() returns.
+  let signal
+  try {
+    signal = context.init?.signal
+    if (signal === undefined && isRequest(context.input)) signal = context.input.signal
+  } catch {
+    // Preserve a native rejection even if a wrapper provides a throwing getter.
+  }
   var reportFetch = function (partialContext) {
     context.state = 'resolve'
     assign(context, partialContext)
-    // context.duration = elapsed(context.startClocks.timeStamp, timeStampNow())
-    // if ('stack' in response || response instanceof Error) {
-    //   context.status = 0
-    //   context.isAborted =
-    //     response instanceof DOMException &&
-    //     response.code === DOMException.ABORT_ERR
-    //   context.error = response
-    // } else if ('status' in response) {
-    //   context.response = response
-    //   try {
-    //     context.responseType =
-    //       (response.constructor === Response && response.type) || '' // issue The Response type getter can only be used on instances of Response
-    //   } catch (err) {
-    //     context.responseType = ''
-    //   }
-
-    //   context.status = response.status
-    //   context.isAborted = false
-    // }
     observable.notify(context)
   }
   responsePromise.then(
     monitor(function (response) {
+      // A third-party Fetch wrapper may fulfill without returning a Response.
+      if (!response) {
+        reportFetch({ status: 0, isAborted: false })
+        return
+      }
       var responseType = ''
       try {
         responseType =
@@ -124,10 +133,8 @@ function afterSend(observable, responsePromise, startContext) {
       reportFetch({
         status: 0,
         isAborted:
-          (context.init &&
-            context.init.signal &&
-            context.init.signal.aborted) ||
-          (error instanceof DOMException &&
+          signal?.aborted === true ||
+          (typeof DOMException !== 'undefined' && error instanceof DOMException &&
             error.code === DOMException.ABORT_ERR),
         error: error
       })

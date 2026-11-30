@@ -1,4 +1,10 @@
 import {
+  assign,
+  extend,
+  extend2Lev,
+  coverExtend,
+  deepClone,
+  mergeInto,
   deepSnakeCase,
   find,
   findByPath,
@@ -82,4 +88,34 @@ describe('tools helpers', () => {
     expect(objectHasValue({ a: 1, b: 2 }, 2)).toBeTrue()
     expect(objectHasValue({ a: 1, b: 2 }, 3)).toBeFalse()
   })
+  it('merges own data without mutating inherited objects', () => {
+    const template = { settings: { enabled: false } }
+    const copy = mergeInto(Object.create(template), { settings: { enabled: true } })
+    expect(copy.settings.enabled).toBeTrue()
+    expect(template.settings.enabled).toBeFalse()
+
+    // JSON keys are ordinary data, including names shared with built-in accessors.
+    const source = Object.create(null)
+    source.__proto__ = 'label'
+    const clone = deepClone(source)
+    expect(Object.getPrototypeOf(clone)).toBe(Object.prototype)
+    expect(Object.getOwnPropertyDescriptor(clone, '__proto__').value).toBe('label')
+  })
+
+
+  it('copies only safe own keys in shallow and two-level merges', () => {
+    const source = Object.create({ inherited: 42 })
+    for (const key of ['__proto__', 'constructor', 'prototype', 'label']) {
+      Object.defineProperty(source, key, { enumerable: true, value: 'data' })
+    }
+    for (const merge of [assign, extend, extend2Lev, coverExtend]) {
+      expect(Object.keys(merge({}, source))).toEqual(['label'])
+    }
+    const parent = { tags: { original: true } }
+    const result = extend2Lev(Object.create(parent), { tags: { id: 1 } })
+    expect(parent.tags).toEqual({ original: true })
+    expect(result.tags).toEqual({ id: 1 })
+    expect(extend2Lev({ tags: { id: 1 } }, { tags: source }).tags).toEqual({ id: 1, label: 'data' })
+  })
+
 })

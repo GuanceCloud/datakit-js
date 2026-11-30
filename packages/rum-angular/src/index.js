@@ -1,10 +1,11 @@
-import { assign, clocksNow, createHandlingStack } from '@cloudcare/browser-core'
+import { assign, clocksNow, createBoundedBuffer, createHandlingStack } from '@cloudcare/browser-core'
 
+var pluginRouterBindings = new WeakMap()
 var activeRum
 var activeConfiguration = {}
 var activeAddError
-var pendingInitCallbacks = []
-var pendingStartCallbacks = []
+var pendingInitCallbacks = createBoundedBuffer()
+var pendingErrors = createBoundedBuffer()
 
 export function angularPlugin(configuration) {
   if (configuration === undefined) {
@@ -14,21 +15,40 @@ export function angularPlugin(configuration) {
   return {
     name: 'angular',
     onInit: function (context) {
-      activeRum = getPublicApi(context)
-      activeConfiguration = configuration
-      activeAddError = context.addError || activeAddError
-
       if (configuration.router) {
         context.initConfiguration.trackViewsManually = true
       }
 
-      drainCallbacks(pendingInitCallbacks, function (callback) {
-        callback(activeConfiguration, activeRum)
-      })
-      drainPendingErrors()
+      // Older SDKs invoke onInit without a configuration-ready callback.
+      if (context.onConfigurationReady) {
+        context.onConfigurationReady(connect)
+      } else {
+        connect()
+      }
 
-      if (isRouter(configuration.router)) {
-        trackAngularRouter(configuration.router, activeRum, configuration)
+      function connect() {
+        activeRum = getPublicApi(context)
+        activeConfiguration = configuration
+        activeAddError = context.addError || activeAddError
+
+        pendingInitCallbacks.drain()
+        drainPendingErrors()
+
+        var binding = pluginRouterBindings.get(activeRum)
+        if (binding && binding.options.router === configuration.router) {
+          binding.options.getViewName = configuration.getViewName
+          return
+        }
+        if (binding) {
+          binding.subscription?.unsubscribe?.()
+          pluginRouterBindings.delete(activeRum)
+        }
+        if (isRouter(configuration.router) && activeRum) {
+          // A corrected init may supply a new plugin object for the same SDK and Router.
+          var options = assign({}, configuration)
+          var subscription = trackAngularRouter(options.router, activeRum, options)
+          pluginRouterBindings.set(activeRum, { options, subscription })
+        }
       }
     },
     onRumStart: function (context) {
@@ -49,9 +69,11 @@ export function addAngularError(error, context) {
     context: assignContext({ framework: 'angular' }, context),
     startClocks: clocksNow()
   }
-  whenRumStarted(function (addError) {
-    addError(providedError)
-  })
+  if (activeAddError) {
+    activeAddError(providedError)
+  } else if (typeof window !== 'undefined') {
+    pendingErrors.add(addError => addError(providedError))
+  }
 }
 
 export class RumAngularErrorHandler {
@@ -150,8 +172,8 @@ export function resetAngularPlugin() {
   activeRum = undefined
   activeConfiguration = {}
   activeAddError = undefined
-  pendingInitCallbacks.length = 0
-  pendingStartCallbacks.length = 0
+  pendingInitCallbacks = createBoundedBuffer()
+  pendingErrors = createBoundedBuffer()
 }
 
 function startAngularView(root, url, rum, options) {
@@ -164,7 +186,7 @@ function startAngularView(root, url, rum, options) {
   }
   rum.startView({
     name: name,
-    url: url,
+    excludeHashRouteOuterQuery: true,
     context: {
       framework: 'angular',
       router: 'angular-router'
@@ -226,31 +248,14 @@ function normalizePath(value) {
 function whenRumInitialized(callback) {
   if (activeRum) {
     callback(activeConfiguration, activeRum)
-  } else {
-    pendingInitCallbacks.push(callback)
-  }
-}
-
-function whenRumStarted(callback) {
-  if (activeAddError) {
-    callback(activeAddError)
-  } else {
-    pendingStartCallbacks.push(callback)
+  } else if (typeof window !== 'undefined') {
+    pendingInitCallbacks.add(() => callback(activeConfiguration, activeRum))
   }
 }
 
 function drainPendingErrors() {
   if (activeAddError) {
-    drainCallbacks(pendingStartCallbacks, function (callback) {
-      callback(activeAddError)
-    })
-  }
-}
-
-function drainCallbacks(callbacks, invoke) {
-  var pending = callbacks.splice(0, callbacks.length)
-  for (var i = 0; i < pending.length; i += 1) {
-    invoke(pending[i])
+    pendingErrors.drain(activeAddError)
   }
 }
 

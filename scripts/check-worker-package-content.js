@@ -33,10 +33,9 @@ try {
   }
 
   const packs = JSON.parse(result.stdout)
-  const files =
-    packs[0] && Array.isArray(packs[0].files)
-      ? packs[0].files.map((file) => file.path)
-      : []
+  // npm 10 returns an array. npm 12 keys workspace pack results by package name.
+  const pack = Object.values(packs).find((entry) => entry.name === '@cloudcare/browser-worker')
+  const files = pack && Array.isArray(pack.files) ? pack.files.map((file) => file.path) : []
   const requiredFiles = ['bundle/worker.js', 'bundle/canvas-worker.js']
   const missingFiles = requiredFiles.filter((file) => !files.includes(file))
   if (missingFiles.length) {

@@ -21,9 +21,7 @@ export function createValueHistory(params) {
 
   var entries = []
   if (cleanupHistoriesInterval === null) {
-    cleanupHistoriesInterval = setInterval(function () {
-      return clearExpiredValues()
-    }, CLEAR_OLD_VALUES_INTERVAL)
+    cleanupHistoriesInterval = setInterval(cleanupHistories, CLEAR_OLD_VALUES_INTERVAL)
   }
 
   function clearExpiredValues() {
@@ -112,7 +110,7 @@ export function createValueHistory(params) {
    */
   function stop() {
     cleanupTasks.delete(clearExpiredValues)
-    if (cleanupTasks.size === 0 && cleanupHistoriesInterval) {
+    if (cleanupTasks.size === 0 && cleanupHistoriesInterval !== null) {
       clearInterval(cleanupHistoriesInterval)
       cleanupHistoriesInterval = null
     }

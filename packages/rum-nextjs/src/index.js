@@ -4,13 +4,13 @@ import { useEffect, useRef } from 'react'
 import { useParams, usePathname } from 'next/navigation'
 import { useRouter } from 'next/router'
 import { createErrorBoundary } from '@cloudcare/browser-rum-react'
-import { clocksNow, createHandlingStack } from '@cloudcare/browser-core'
+import { createBoundedBuffer, clocksNow, createHandlingStack } from '@cloudcare/browser-core'
 
 var activeRum
 var activeConfiguration = {}
 var activeAddError
-var pendingInitCallbacks = []
-var pendingStartCallbacks = []
+var pendingInitCallbacks = createBoundedBuffer()
+var pendingStartCallbacks = createBoundedBuffer()
 var lastNavigationUrl
 var lastStartedPath
 var lastStartedViewName
@@ -28,9 +28,7 @@ export function nextjsPlugin(configuration) {
       activeAddError = context.addError || activeAddError
       context.initConfiguration.trackViewsManually = true
 
-      drainCallbacks(pendingInitCallbacks, function (callback) {
-        callback(activeRum)
-      })
+      pendingInitCallbacks.drain(activeRum)
       drainPendingErrors()
 
       if (configuration.router) {
@@ -271,8 +269,8 @@ export function resetNextjsPlugin() {
   activeRum = undefined
   activeConfiguration = {}
   activeAddError = undefined
-  pendingInitCallbacks.length = 0
-  pendingStartCallbacks.length = 0
+  pendingInitCallbacks = createBoundedBuffer()
+  pendingStartCallbacks = createBoundedBuffer()
   lastNavigationUrl = undefined
   lastStartedPath = undefined
   lastStartedViewName = undefined
@@ -382,31 +380,22 @@ function buildNextjsErrorContext(error, errorInfo, context) {
 function whenRumInitialized(callback) {
   if (activeRum) {
     callback(activeRum)
-  } else {
-    pendingInitCallbacks.push(callback)
+  } else if (typeof window !== 'undefined') {
+    pendingInitCallbacks.add(callback)
   }
 }
 
 function whenRumStarted(callback) {
   if (activeAddError) {
     callback(activeAddError)
-  } else {
-    pendingStartCallbacks.push(callback)
+  } else if (typeof window !== 'undefined') {
+    pendingStartCallbacks.add(callback)
   }
 }
 
 function drainPendingErrors() {
   if (activeAddError) {
-    drainCallbacks(pendingStartCallbacks, function (callback) {
-      callback(activeAddError)
-    })
-  }
-}
-
-function drainCallbacks(callbacks, invoke) {
-  var pending = callbacks.splice(0, callbacks.length)
-  for (var i = 0; i < pending.length; i += 1) {
-    invoke(pending[i])
+    pendingStartCallbacks.drain(activeAddError)
   }
 }
 

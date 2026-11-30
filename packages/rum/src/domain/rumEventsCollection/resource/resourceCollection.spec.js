@@ -2,6 +2,8 @@ import {
   LifeCycle,
   LifeCycleEventType,
   RequestType,
+  processedMessageByDataMap,
+  withSnakeCaseKeys,
   ResourceType
 } from '@cloudcare/browser-core'
 import { startResourceCollection } from './resourceCollection'
@@ -11,7 +13,8 @@ describe('resourceCollection', () => {
   let OriginalPerformanceObserver
 
   class FakePerformanceObserver {
-    constructor() {
+    constructor(callback) {
+      this.deliver = entries => callback({ getEntries: () => entries })
       this.disconnect = jasmine.createSpy('disconnect')
       FakePerformanceObserver.instances.push(this)
     }
@@ -463,7 +466,8 @@ describe('resourceCollection', () => {
       },
       traceId: 'trace-id',
       spanId: 'span-id',
-      traceSampled: true
+      traceSampled: true,
+      visitorId: 'p11111111111111111111111111111111'
     })
 
     const event = collected.calls.mostRecent().args[0]
@@ -474,6 +478,9 @@ describe('resourceCollection', () => {
     expect(event.rawRumEvent._gc).toEqual({
       traceId: 'trace-id',
       spanId: 'span-id'
+    })
+    expect(event.rawRumEvent.context).toEqual({
+      visitor_id: 'p11111111111111111111111111111111'
     })
   })
 
@@ -517,6 +524,7 @@ describe('resourceCollection', () => {
       traceId: 'tracked-trace-id',
       spanId: 'tracked-span-id',
       traceSampled: true,
+      visitorId: 'p22222222222222222222222222222222',
       requestHeaderContexts: {
         'x-rum-resource-id': resourceId
       }
@@ -535,6 +543,9 @@ describe('resourceCollection', () => {
           _gc: {
             traceId: 'tracked-trace-id',
             spanId: 'tracked-span-id'
+          },
+          context: {
+            visitor_id: 'p22222222222222222222222222222222'
           }
         })
       })
@@ -1376,17 +1387,84 @@ describe('resourceCollection', () => {
     expect(event.rawRumEvent._gc).toBeUndefined()
   })
 
+  for (const serialization of ['complete', 'partial', 'throws', 'unavailable']) {
+    it('preserves the complete Fetch intake schema with ' + serialization + ' Timing.toJSON', () => {
+      const url = 'https://example.org/orders/42?fixture=field'
+      const entry = {
+        name: url, entryType: 'resource', initiatorType: 'fetch',
+        startTime: 10, duration: 40, redirectStart: 10, redirectEnd: 12, fetchStart: 12,
+        domainLookupStart: 13, domainLookupEnd: 15, connectStart: 15, secureConnectionStart: 16,
+        connectEnd: 19, requestStart: 20, responseStart: 25, responseEnd: 50,
+        responseStatus: 206, deliveryType: 'cache', nextHopProtocol: 'h2',
+        decodedBodySize: 256, encodedBodySize: 64, transferSize: 0, renderBlockingStatus: 'non-blocking'
+      }
+      if (serialization === 'complete') entry.toJSON = () => ({ ...entry })
+      if (serialization === 'partial') entry.toJSON = () => ({ startTime: 10, duration: 40, nextHopProtocol: undefined })
+      if (serialization === 'throws') entry.toJSON = () => { throw new Error('unavailable') }
+      const lifeCycle = new LifeCycle()
+      const collection = startResourceCollection(lifeCycle, { isIntakeUrl: () => false },
+        { wasInPageStateDuringPeriod: () => false }, { push: task => task() }, () => {})
+      const collected = jasmine.createSpy('collected')
+      lifeCycle.subscribe(LifeCycleEventType.RAW_RUM_EVENT_COLLECTED, collected)
+      try {
+        const request = {
+          requestIndex: 1, url, type: RequestType.FETCH, method: 'POST', status: 206,
+          startClocks: { relative: 9, timeStamp: 100 }, duration: 17,
+          traceId: 'trace', spanId: 'span', traceSampled: true, visitorId: 'visitor',
+          response: new Response(null, { status: 206 })
+        }
+        lifeCycle.notify(LifeCycleEventType.REQUEST_STARTED, request)
+        lifeCycle.notify(LifeCycleEventType.REQUEST_COMPLETED, request)
+        FakePerformanceObserver.instances[0].deliver([entry])
+        expect(collected).toHaveBeenCalledTimes(1)
+        const { rawRumEvent, domainContext } = collected.calls.first().args[0]
+        expect(domainContext.response).toBe(request.response)
+        expect(domainContext.performanceEntry).toEqual(jasmine.objectContaining({
+          responseEnd: 50, decodedBodySize: 256, nextHopProtocol: 'h2', renderBlockingStatus: 'non-blocking'
+        }))
+        const { rowData, rowStr } = processedMessageByDataMap(withSnakeCaseKeys(rawRumEvent))
+        const ms = 1000000
+        const phase = (start, duration) => JSON.stringify({ duration: duration * ms, start: start * ms })
+        const expected = {
+          duration: 40 * ms, resource_duration_source: 'resource_timing', resource_type: 'fetch',
+          resource_url: url, resource_url_host: 'example.org', resource_url_path: '/orders/42',
+          resource_url_path_group: '/orders/?', resource_url_query: '{"fixture":"field"}',
+          resource_delivery_type: 'cache', resource_protocol: 'h2', resource_render_blocking_status: 'non-blocking',
+          resource_size: 256, resource_decode_size: 256, resource_encode_size: 64, resource_transfer_size: 0,
+          resource_dns: 2 * ms, resource_tcp: 4 * ms, resource_ssl: 3 * ms, resource_ttfb: 5 * ms,
+          resource_first_byte: 5 * ms, resource_trans: 25 * ms, resource_redirect: 2 * ms,
+          resource_dns_time: phase(3, 2), resource_connect_time: phase(5, 4), resource_ssl_time: phase(6, 3),
+          resource_first_byte_time: phase(10, 5), resource_download_time: phase(15, 25), resource_redirect_time: phase(0, 2),
+          visitor_id: 'visitor', custom_keys: '["visitor_id"]'
+        }
+        expect(rowData.fields).toEqual(expected)
+        expect(rowData.tags).toEqual({
+          resource_id: jasmine.any(String), resource_method: 'POST', resource_status: '206',
+          resource_status_group: '2xx', trace_id: 'trace', span_id: 'span'
+        })
+        for (const [key, value] of Object.entries(expected)) {
+          const serialized = typeof value === 'string' ? JSON.stringify(value) : String(value)
+          expect(rowStr).withContext(key).toContain(key + '=' + serialized)
+        }
+        for (const [key, value] of Object.entries(rowData.tags)) expect(rowStr).toContain(key + '=' + value)
+      } finally {
+        collection.stop()
+      }
+    })
+  }
+
   it('should expose matched timing details and request domain context for completed requests', () => {
     const lifeCycle = new LifeCycle()
     const collected = jasmine.createSpy('collected')
-    const originalGetEntriesByName = performance.getEntriesByName
+    const url = 'https://example.com/api/orders?x=1'
     const matchedEntry = {
-      startTime: 19,
+      name: url, entryType: 'resource', initiatorType: 'fetch',
+      startTime: 21,
       duration: 10,
-      fetchStart: 19,
-      domainLookupStart: 19,
-      domainLookupEnd: 20,
-      connectStart: 20,
+      fetchStart: 21,
+      domainLookupStart: 21,
+      domainLookupEnd: 21,
+      connectStart: 21,
       connectEnd: 21,
       requestStart: 21,
       responseStart: 25,
@@ -1398,7 +1476,7 @@ describe('resourceCollection', () => {
       encodedBodySize: 2,
       transferSize: 2,
       toJSON: jasmine.createSpy('toJSON').and.returnValue({
-        startTime: 19,
+        startTime: 21,
         duration: 10,
         responseStatus: 202,
         deliveryType: 'cache',
@@ -1406,19 +1484,16 @@ describe('resourceCollection', () => {
         decodedBodySize: 2,
         encodedBodySize: 2,
         transferSize: 2,
-        fetchStart: 19,
-        domainLookupStart: 19,
-        domainLookupEnd: 20,
-        connectStart: 20,
+        fetchStart: 21,
+        domainLookupStart: 21,
+        domainLookupEnd: 21,
+        connectStart: 21,
         connectEnd: 21,
         requestStart: 21,
         responseStart: 25,
         responseEnd: 29
       })
     }
-    performance.getEntriesByName = jasmine
-      .createSpy('getEntriesByName')
-      .and.returnValue([matchedEntry])
 
     startResourceCollection(
       lifeCycle,
@@ -1440,9 +1515,12 @@ describe('resourceCollection', () => {
     const response = { ok: true }
     const input = { path: '/orders' }
     const init = { method: 'POST' }
+    lifeCycle.notify(LifeCycleEventType.REQUEST_STARTED, {
+      requestIndex: 1, url, type: RequestType.FETCH, startClocks: { relative: 20 }
+    })
     const error = new Error('network')
     lifeCycle.notify(LifeCycleEventType.REQUEST_COMPLETED, {
-      url: 'https://example.com/api/orders?x=1',
+      requestIndex: 1, url,
       method: 'POST',
       status: 202,
       type: RequestType.FETCH,
@@ -1461,8 +1539,13 @@ describe('resourceCollection', () => {
       requestHeaderContexts: [{ header: 'x-test' }]
     })
 
+    expect(collected).not.toHaveBeenCalled()
+    FakePerformanceObserver.instances[0].deliver([matchedEntry])
+    expect(collected).toHaveBeenCalledTimes(1)
     const event = collected.calls.mostRecent().args[0]
-    expect(event.startTime).toBe(19)
+    expect(event.startTime).toBe(21)
+    expect(event.rawRumEvent.resource.duration).toBe(10000000)
+    expect(event.rawRumEvent.resource.durationSource).toBe('resource_timing')
     expect(event.rawRumEvent.date).toEqual(jasmine.any(Number))
     expect(event.rawRumEvent.resource.deliveryType).toBe('cache')
     expect(event.rawRumEvent.resource.protocol).toBe('h3')
@@ -1476,6 +1559,33 @@ describe('resourceCollection', () => {
     expect(event.domainContext.handlingStack).toBe('request-stack')
     expect(event.domainContext.requestHeaderContexts).toEqual([{ header: 'x-test' }])
 
-    performance.getEntriesByName = originalGetEntriesByName
   })
+  it('derives all uploaded URL fields from the bounded data URL', () => {
+    const lifeCycle = new LifeCycle()
+    const collected = jasmine.createSpy()
+    lifeCycle.subscribe(LifeCycleEventType.RAW_RUM_EVENT_COLLECTED, collected)
+    const url = 'DATA:text/plain,private,' + 'x'.repeat(24000) + '?q=private'
+    const collection = startResourceCollection(
+      lifeCycle, { isIntakeUrl: () => false, resourceUrlLimit: 50000 },
+      { wasInPageStateDuringPeriod: () => false }, { push: task => task() }, () => {}
+    )
+    try {
+      lifeCycle.notify(LifeCycleEventType.REQUEST_COMPLETED, {
+        url, method: 'GET', status: 200, type: RequestType.XHR, duration: 12,
+        startClocks: { relative: 10, timeStamp: 20 }
+      })
+      FakePerformanceObserver.instances[0].deliver([{
+        entryType: 'resource', initiatorType: 'img', name: url, duration: 12,
+        startTime: 10, responseEnd: 22
+      }])
+      expect(collected.calls.count()).toBe(2)
+      for (const [event] of collected.calls.allArgs()) {
+        expect(event.rawRumEvent.resource.url).toBe('DATA:text/plain,[...]')
+        expect(JSON.stringify(event.rawRumEvent)).not.toContain('private')
+      }
+    } finally {
+      collection.stop()
+    }
+  })
+
 })

@@ -13,34 +13,34 @@ export function jsonStringify(value, replacer, space) {
     return JSON.stringify(value)
   }
 
-  // Note: The order matter here. We need to detach toJSON methods on parent classes before their
-  // subclasses.
-  var restoreObjectPrototypeToJson = detachToJsonMethod(Object.prototype)
-  var restoreArrayPrototypeToJson = detachToJsonMethod(Array.prototype)
-  var restoreValuePrototypeToJson = detachToJsonMethod(
-    Object.getPrototypeOf(value)
-  )
-  var restoreValueToJson = detachToJsonMethod(value)
-
+  var restoreObject = noop
+  var restoreArray = noop
+  var restorePrototype = noop
+  var restoreValue = noop
   try {
+    restoreObject = detachToJsonMethod(Object.prototype)
+    restoreArray = detachToJsonMethod(Array.prototype)
+    restorePrototype = detachToJsonMethod(Object.getPrototypeOf(value))
+    restoreValue = detachToJsonMethod(value)
     return JSON.stringify(value, replacer, space)
   } catch {
     return '<error: unable to serialize object>'
   } finally {
-    restoreObjectPrototypeToJson()
-    restoreArrayPrototypeToJson()
-    restoreValuePrototypeToJson()
-    restoreValueToJson()
+    // The value or its prototype can also be one of the native prototypes.
+    restoreValue()
+    restorePrototype()
+    restoreArray()
+    restoreObject()
   }
 }
 
 export function detachToJsonMethod(value) {
-  const object = value
-  const objectToJson = object.toJSON
-  if (objectToJson) {
-    delete object.toJSON
+  const descriptor = value && Object.getOwnPropertyDescriptor(value, 'toJSON')
+  if (descriptor && descriptor.configurable) {
+    // Removing the key would make restoration impossible on a non-extensible object.
+    Object.defineProperty(value, 'toJSON', { value: undefined, enumerable: false })
     return function () {
-      object.toJSON = objectToJson
+      Object.defineProperty(value, 'toJSON', descriptor)
     }
   }
   return noop

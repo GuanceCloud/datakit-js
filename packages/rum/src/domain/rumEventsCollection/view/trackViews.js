@@ -11,6 +11,7 @@ import {
   ViewLoadingType,
   LifeCycleEventType,
   PageExitReason,
+  SESSION_TIME_OUT_DELAY,
   isHashAnAnchor,
   getPathFromHash,
   noop,
@@ -18,9 +19,11 @@ import {
   Observable,
   clearInterval,
   setTimeout,
+  clearTimeout,
   isNullUndefinedDefaultValue,
   createContextManager,
   addEventListeners,
+  DOM_EVENT,
   canUseEventBridge
 } from '@cloudcare/browser-core'
 
@@ -43,9 +46,6 @@ export function trackViews(
   recorderApi
 ) {
   var eventBridgeAvailable = canUseEventBridge()
-  var isWebViewActive =
-    !eventBridgeAvailable ||
-    (document.visibilityState !== 'hidden' && document.hasFocus())
   var activeViews = new Set()
   function startNewView(
     loadingType,
@@ -64,7 +64,8 @@ export function trackViews(
       viewOptions,
       canMatchSoftNavigation,
       fallbackNavigationType,
-      recorderApi
+      recorderApi,
+      eventBridgeAvailable
     )
     activeViews.add(newlyCreatedView)
     newlyCreatedView.stopObservable.subscribe(function () {
@@ -73,10 +74,6 @@ export function trackViews(
         softNavigationView = undefined
       }
     })
-    if (!isWebViewActive) {
-      newlyCreatedView.end({ sessionIsActive: false })
-      newlyCreatedView.stop()
-    }
     return newlyCreatedView
   }
   var currentView = startNewView(
@@ -115,7 +112,7 @@ export function trackViews(
       }
     }
   )
-  var stopWebViewLifecycleTracking = noop
+  var forcedSessionSubscription
   startViewLifeCycle()
   var pendingNavigation
   var locationChangeSubscription = renewViewOnLocationChange(
@@ -127,34 +124,38 @@ export function trackViews(
         name: currentView.name,
         service: currentView.service,
         version: currentView.version,
+        excludeHashRouteOuterQuery: currentView.excludeHashRouteOuterQuery,
         context: currentView.contextManager.getContext()
       })
     }
-    function endWebView() {
-      currentView.end({ sessionIsActive: false })
-      currentView.stop()
-    }
     lifeCycle.subscribe(LifeCycleEventType.SESSION_RENEWED, renewCurrentView)
-
-    lifeCycle.subscribe(LifeCycleEventType.SESSION_EXPIRED, function () {
-      currentView.end({ sessionIsActive: false })
-    })
-
-    if (eventBridgeAvailable) {
-      function updateWebViewLifecycle(event) {
-        var nextIsActive =
-          document.visibilityState !== 'hidden' && event.type !== 'blur'
-        if (nextIsActive !== isWebViewActive) {
-          isWebViewActive = nextIsActive
-          isWebViewActive ? renewCurrentView() : endWebView()
-        }
+    forcedSessionSubscription = lifeCycle.subscribe(
+      LifeCycleEventType.SESSION_FORCED,
+      function () {
+        currentView.update({ isForcedSessionUpdate: true })
       }
-      stopWebViewLifecycleTracking = addEventListeners(
-        window,
-        ['blur', 'focus', 'resume', 'visibilitychange'],
-        updateWebViewLifecycle
-      ).stop
-    }
+    )
+
+    lifeCycle.subscribe(
+      LifeCycleEventType.SESSION_EXPIRED,
+      function (sessionExpirationTime) {
+        var sessionExpirationClocks
+        if (
+          typeof sessionExpirationTime === 'number' &&
+          sessionExpirationTime >= currentView.startClocks.timeStamp
+        ) {
+          const origin = clocksOrigin()
+          sessionExpirationClocks = {
+            relative: elapsed(origin.timeStamp, sessionExpirationTime),
+            timeStamp: sessionExpirationTime
+          }
+        }
+        currentView.end({
+          sessionIsActive: false,
+          endClocks: sessionExpirationClocks
+        })
+      }
+    )
   }
 
   function renewViewOnLocationChange(locationChangeObservable) {
@@ -215,7 +216,7 @@ export function trackViews(
       if (locationChangeSubscription) {
         locationChangeSubscription.unsubscribe()
       }
-      stopWebViewLifecycleTracking()
+      forcedSessionSubscription.unsubscribe()
       softNavigationMetricsTracking()
       currentView.end()
       activeViews.forEach(function (view) {
@@ -235,8 +236,10 @@ function newView(
   viewOptions,
   canMatchSoftNavigation,
   fallbackNavigationType,
-  recorderApi
+  recorderApi,
+  eventBridgeAvailable
 ) {
+  var maxViewDuration = eventBridgeAvailable ? Infinity : SESSION_TIME_OUT_DELAY
   // Setup initial values
   if (startClocks === undefined) {
     startClocks = clocksNow()
@@ -268,6 +271,7 @@ function newView(
     startClocks: startClocks,
     service: service,
     version: version,
+    excludeHashRouteOuterQuery: viewOptions && viewOptions.excludeHashRouteOuterQuery,
     url: viewOptions && viewOptions.url
   }
   lifeCycle.notify(LifeCycleEventType.BEFORE_VIEW_CREATED, viewCreatedEvent)
@@ -352,9 +356,27 @@ function newView(
     replayRecordingStateSubscription =
       recorderApi.recordingStateObservable.subscribe(updateReplayRecordingState)
   }
+  var terminalViewUpdated = false
+  var restoreTimeoutId
+  function cancelRestoreViewUpdate() {
+    if (restoreTimeoutId !== undefined) {
+      clearTimeout(restoreTimeoutId)
+      restoreTimeoutId = undefined
+    }
+  }
   const pageMayExitSubscription = lifeCycle.subscribe(
     LifeCycleEventType.PAGE_EXITED,
     (pageMayExitEvent) => {
+      cancelRestoreViewUpdate()
+      if (pageMayExitEvent.reason === PageExitReason.PAGE_TERMINATED) {
+        // Refresh duration and context before the batch's synchronous exit
+        // flush. Keep Replay running; its terminal handler does no new work.
+        if (!terminalViewUpdated) {
+          terminalViewUpdated = true
+          triggerViewUpdate()
+        }
+        return
+      }
       var isReplayRecording =
         recorderApi &&
         typeof recorderApi.isRecording === 'function' &&
@@ -363,17 +385,54 @@ function newView(
         (pageMayExitEvent.reason === PageExitReason.UNLOADING &&
           (!isReplayRecording || !hasReplayRecordingStateObservable)) ||
         (pageMayExitEvent.reason !== PageExitReason.UNLOADING &&
-          isReplayRecording)
+          isReplayRecording) ||
+        (eventBridgeAvailable && pageMayExitEvent.reason === PageExitReason.HIDDEN)
       ) {
-        // Replay segments flush at every page-exit boundary. Keep the View
-        // duration aligned with those boundaries only while Replay is active;
-        // unloading remains the existing update boundary for every RUM view.
+        // Replay segments flush at non-terminal page-exit boundaries. Keep the View
+        // duration aligned with those boundaries while Replay is active. A
+        // bridged View also refreshes on hide without ending metric collection.
         // An active recorder with a state observable publishes its final View
         // after stop, so do not publish the same unload boundary twice here.
         triggerViewUpdate()
       }
     }
   )
+  var stopWebViewRestoreTracking = noop
+  if (eventBridgeAvailable) {
+    var wasHidden = document.visibilityState === 'hidden'
+    var stopRestoreListeners = addEventListeners(
+      window,
+      [DOM_EVENT.VISIBILITY_CHANGE, DOM_EVENT.RESUME, DOM_EVENT.PAGE_SHOW],
+      function () {
+        var isHidden = document.visibilityState === 'hidden'
+        var shouldRefresh = wasHidden && !isHidden
+        wasHidden = isHidden
+        if (isHidden) {
+          cancelRestoreViewUpdate()
+        } else if (shouldRefresh && !terminalViewUpdated) {
+          // Visibility is resumable, including BFCache. Keep the View identity,
+          // navigation observers and late resource counters across this boundary.
+          // Capture the transition now, but let application event handlers update
+          // global context before assembling the restored View.
+          restoreTimeoutId = setTimeout(function () {
+            restoreTimeoutId = undefined
+            if (
+              endClocks === undefined &&
+              !terminalViewUpdated &&
+              document.visibilityState !== 'hidden'
+            ) {
+              triggerViewUpdate()
+            }
+          }, 0)
+        }
+      },
+      { capture: true }
+    ).stop
+    stopWebViewRestoreTracking = function () {
+      stopRestoreListeners()
+      cancelRestoreViewUpdate()
+    }
+  }
   triggerViewUpdate()
   // View context update should always be throttled
   contextManager.changeObservable.subscribe(scheduleViewUpdate)
@@ -391,13 +450,14 @@ function newView(
     throttled()
   }
 
-  function triggerViewUpdate() {
+  function triggerViewUpdate(options) {
     cancelScheduleViewUpdate()
     triggerBeforeViewUpdate()
     documentVersion += 1
     var currentEnd =
       endClocks === undefined ? timeStampNow() : endClocks.timeStamp
     lifeCycle.notify(LifeCycleEventType.VIEW_UPDATED, {
+      isForcedSessionUpdate: Boolean(options && options.isForcedSessionUpdate),
       customTimings: customTimings,
       documentVersion: documentVersion,
       id: id,
@@ -411,17 +471,23 @@ function newView(
       startClocks: startClocks,
       commonViewMetrics: getCommonViewMetrics(),
       initialViewMetrics: initialViewMetrics,
-      duration: elapsed(startClocks.timeStamp, currentEnd),
+      duration: Math.min(
+        elapsed(startClocks.timeStamp, currentEnd),
+        maxViewDuration
+      ),
       isActive: endClocks === undefined,
       sessionIsActive: sessionIsActive,
       eventCounts: eventCounts
     })
   }
   var result = {
+    update: triggerViewUpdate,
     name: name,
     service: service,
     version: version,
     contextManager: contextManager,
+    excludeHashRouteOuterQuery: viewCreatedEvent.excludeHashRouteOuterQuery,
+    startClocks: startClocks,
     stopObservable: stopObservable,
     end: function (options) {
       if (endClocks) {
@@ -447,12 +513,14 @@ function newView(
       setViewEnd(endClocks.relative)
       stopCommonViewMetricsTracking()
       pageMayExitSubscription.unsubscribe()
+      stopWebViewRestoreTracking()
       triggerViewUpdate()
       setTimeout(function () {
         result.stop()
       }, KEEP_TRACKING_AFTER_VIEW_DELAY)
     },
     stop: function () {
+      stopWebViewRestoreTracking()
       stopInitialViewMetricsTracking()
       stopEventCountsTracking()
       stopINPTracking()

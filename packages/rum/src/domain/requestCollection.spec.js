@@ -47,7 +47,9 @@ describe('requestCollection', () => {
   it('should notify xhr start and completion with tracing metadata', () => {
     const lifeCycle = new LifeCycle()
     const tracer = {
-      traceXhr: jasmine.createSpy('traceXhr'),
+      traceXhr: jasmine.createSpy('traceXhr').and.callFake((context) => {
+        context.visitorId = 'p11111111111111111111111111111111'
+      }),
       clearTracingIfNeeded: jasmine.createSpy('clearTracingIfNeeded')
     }
     const started = jasmine.createSpy('started')
@@ -82,6 +84,7 @@ describe('requestCollection', () => {
         method: 'POST',
         requestIndex: startEvent.requestIndex,
         status: 202,
+        visitorId: 'p11111111111111111111111111111111',
         url: jasmine.stringMatching(/\/api\/orders$/),
         xhr
       })
@@ -90,186 +93,131 @@ describe('requestCollection', () => {
     tracking.stop()
   })
 
-  it('should notify fetch start and completion after the cloned response stream is consumed', (done) => {
+  it('should preserve cross-realm Request metadata without Visitor ID or tracing', async () => {
+    const iframe = document.createElement('iframe')
+    document.body.appendChild(iframe)
+    window.fetch = jasmine.createSpy('fetch').and.returnValue(
+      Promise.resolve(new Response(null, { status: 204 }))
+    )
     const lifeCycle = new LifeCycle()
-    const tracer = {
-      traceFetch: jasmine.createSpy('traceFetch'),
-      clearTracingIfNeeded: jasmine.createSpy('clearTracingIfNeeded')
+    const completed = jasmine.createSpy('completed')
+    lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, completed)
+    const tracking = trackFetch(lifeCycle, configuration, {
+      traceFetch: () => {}, clearTracingIfNeeded: () => {}
+    })
+    try {
+      const input = new iframe.contentWindow.Request(location.origin + '/api/cross-realm', {
+        method: 'POST', headers: { 'x-business': 'preserved' }
+      })
+      await window.fetch(input)
+      const event = completed.calls.mostRecent().args[0]
+      expect(event.url).toBe(input.url)
+      expect(event.method).toBe('POST')
+      expect(event.requestHeaderContexts.get('x-business')).toBe('preserved')
+    } finally {
+      tracking.stop()
+      iframe.remove()
     }
+  })
+
+  it('should complete at headers and leave a slow application stream untouched', async () => {
+    const lifeCycle = new LifeCycle()
     const started = jasmine.createSpy('started')
     const completed = jasmine.createSpy('completed')
-    let resolveFetch
-    const response = {
-      status: 206,
-      type: 'basic',
-      clone: jasmine.createSpy('clone').and.returnValue({
-        body: {
-          getReader() {
-            return {
-              read: jasmine
-                .createSpy('read')
-                .and.returnValues(
-                  Promise.resolve({ done: false, value: new Uint8Array([1, 2]) }),
-                  Promise.resolve({ done: true })
-                ),
-              cancel: jasmine.createSpy('cancel').and.returnValue(Promise.resolve())
-            }
-          }
-        }
-      })
-    }
-
-    window.fetch = jasmine.createSpy('fetch').and.returnValue(
-      new Promise((resolve) => {
-        resolveFetch = resolve
-      })
-    )
-
     lifeCycle.subscribe(LifeCycleEventType.REQUEST_STARTED, started)
     lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, completed)
-
-    const tracking = trackFetch(lifeCycle, configuration, tracer)
-
-    window.fetch('/api/orders', { method: 'patch', headers: { foo: 'bar' } })
-
-    const startEvent = started.calls.mostRecent().args[0]
-    expect(startEvent).toEqual(
-      jasmine.objectContaining({
-        requestIndex: jasmine.any(Number),
-        url: jasmine.stringMatching(/\/api\/orders$/)
-      })
-    )
-    expect(tracer.traceFetch).toHaveBeenCalled()
-
-    resolveFetch(response)
-
-    Promise.resolve()
-      .then(() => Promise.resolve())
-      .then(() => {
-        setTimeout(() => {
-        expect(tracer.clearTracingIfNeeded).toHaveBeenCalled()
-        expect(completed.calls.mostRecent().args[0]).toEqual(
-          jasmine.objectContaining({
-            type: 'fetch',
-            method: 'PATCH',
-            requestIndex: startEvent.requestIndex,
-            status: 206,
-            response,
-            responseType: '',
-            requestHeaderContexts: { foo: 'bar' },
-            url: jasmine.stringMatching(/\/api\/orders$/)
-          })
-        )
-        tracking.stop()
-        done()
-        }, 0)
-      })
-  })
-
-  it('should fallback to an immediate fetch completion when response cloning fails', (done) => {
-    const lifeCycle = new LifeCycle()
     const tracer = {
-      traceFetch: jasmine.createSpy('traceFetch'),
+      traceFetch: context => { context.visitorId = 'visitor' },
       clearTracingIfNeeded: jasmine.createSpy('clearTracingIfNeeded')
     }
-    const completed = jasmine.createSpy('completed')
-    let resolveFetch
-    const response = {
-      status: 200,
-      clone() {
-        throw new Error('clone failed')
+    let pulls = 0
+    const response = new Response(new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new Uint8Array([++pulls]))
+        if (pulls === 3) controller.close()
       }
-    }
-
-    window.fetch = jasmine.createSpy('fetch').and.returnValue(
-      new Promise((resolve) => {
-        resolveFetch = resolve
-      })
-    )
-
-    lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, completed)
-
+    }), { status: 206 })
+    const clone = spyOn(response, 'clone').and.callThrough()
+    window.fetch = () => Promise.resolve(response)
     const tracking = trackFetch(lifeCycle, configuration, tracer)
-    window.fetch('/api/clone-failure')
-    resolveFetch(response)
-
-    Promise.resolve().then(() => {
-      expect(completed.calls.mostRecent().args[0]).toEqual(
-        jasmine.objectContaining({
-          type: 'fetch',
-          status: 200,
-          duration: jasmine.any(Number),
-          url: jasmine.stringMatching(/\/api\/clone-failure$/)
-        })
-      )
+    try {
+      const result = await window.fetch('/api/orders', { method: 'PATCH', headers: { foo: 'bar' } })
+      expect(result).toBe(response)
+      expect(tracer.clearTracingIfNeeded).toHaveBeenCalledTimes(1)
+      expect(completed).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+        type: 'fetch', method: 'PATCH', status: 206, visitorId: 'visitor',
+        requestIndex: started.calls.first().args[0].requestIndex,
+        requestHeaderContexts: { foo: 'bar' }, response
+      }))
+      expect(clone).not.toHaveBeenCalled()
+      expect(response.bodyUsed).toBeFalse()
+      expect(response.body.locked).toBeFalse()
+      expect(pulls).toBe(1)
+      expect(Array.from(new Uint8Array(await result.arrayBuffer()))).toEqual([1, 2, 3])
+      expect(completed).toHaveBeenCalledTimes(1)
+    } finally {
       tracking.stop()
-      done()
-    })
+    }
   })
 
-  it('should read tracked request headers from a Request input object', (done) => {
+  it('should preserve a rejected fetch and notify once with its original error', async () => {
     const lifeCycle = new LifeCycle()
-    const tracer = {
-      traceFetch: jasmine.createSpy('traceFetch'),
-      clearTracingIfNeeded: jasmine.createSpy('clearTracingIfNeeded')
-    }
     const completed = jasmine.createSpy('completed')
-    let resolveFetch
-    const response = {
-      status: 200,
-      type: 'basic',
-      clone: jasmine.createSpy('clone').and.returnValue({
-        body: {
-          getReader() {
-            return {
-              read: jasmine.createSpy('read').and.returnValue(
-                Promise.resolve({ done: true })
-              ),
-              cancel: jasmine.createSpy('cancel').and.returnValue(Promise.resolve())
-            }
-          }
-        }
-      })
-    }
-
-    window.fetch = jasmine.createSpy('fetch').and.returnValue(
-      new Promise((resolve) => {
-        resolveFetch = resolve
-      })
-    )
-
     lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, completed)
-
-    const tracking = trackFetch(lifeCycle, configuration, tracer)
-    const request = new Request('/api/request-object', {
-      method: 'GET',
-      headers: {
-        'x-rum-resource-id': 'tracker-from-request'
-      }
+    const error = new DOMException('cancelled', 'AbortError')
+    window.fetch = () => Promise.reject(error)
+    const tracking = trackFetch(lifeCycle, configuration, {
+      traceFetch() {}, clearTracingIfNeeded() {}
     })
-
-    window.fetch(request)
-    resolveFetch(response)
-
-    Promise.resolve()
-      .then(() => Promise.resolve())
-      .then(() => {
-        setTimeout(() => {
-          expect(completed.calls.mostRecent().args[0]).toEqual(
-            jasmine.objectContaining({
-              type: 'fetch',
-              status: 200,
-              requestHeaderContexts: jasmine.any(Headers)
-            })
-          )
-          expect(
-            completed.calls.mostRecent().args[0].requestHeaderContexts.get(
-              'x-rum-resource-id'
-            )
-          ).toBe('tracker-from-request')
-          tracking.stop()
-          done()
-        }, 0)
-      })
+    try {
+      await expectAsync(window.fetch('/api/cancel')).toBeRejectedWith(error)
+      expect(completed).toHaveBeenCalledOnceWith(jasmine.objectContaining({
+        type: 'fetch', status: 0, isAborted: true, error, duration: jasmine.any(Number)
+      }))
+    } finally {
+      tracking.stop()
+    }
   })
+
+  it('should read tracked request headers from a Request input object', async () => {
+    const lifeCycle = new LifeCycle()
+    const completed = jasmine.createSpy('completed')
+    lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, completed)
+    window.fetch = () => Promise.resolve(new Response(null, { status: 204 }))
+    const tracking = trackFetch(lifeCycle, configuration, {
+      traceFetch() {}, clearTracingIfNeeded() {}
+    })
+    try {
+      const request = new Request('/api/request-object', {
+        headers: { 'x-rum-resource-id': 'tracker-from-request' }
+      })
+      await window.fetch(request)
+      expect(completed.calls.first().args[0].requestHeaderContexts.get('x-rum-resource-id'))
+        .toBe('tracker-from-request')
+    } finally {
+      tracking.stop()
+    }
+  })
+  it('keeps the tracker ID from dispatch when the application replaces its headers', async () => {
+    const completed = jasmine.createSpy('completed')
+    const lifeCycle = new LifeCycle()
+    lifeCycle.subscribe(LifeCycleEventType.REQUEST_COMPLETED, completed)
+    window.fetch = () => Promise.resolve(new Response(null, { status: 204 }))
+    const tracking = trackFetch(lifeCycle, configuration, { traceFetch() {}, clearTracingIfNeeded() {} })
+    try {
+      const headers = new Headers({ 'x-rum-resource-id': 'at-send' })
+      const promise = window.fetch('/orders', { headers })
+      headers.set('x-rum-resource-id', 'later')
+      await promise
+      expect(completed.calls.first().args[0].resourceTrackerId).toBe('at-send')
+      await window.fetch('/orders', { headers: {
+        get() { throw new Error('not a Headers instance') },
+        'X-RUM-Resource-ID': 'from-record'
+      } })
+      expect(completed.calls.mostRecent().args[0].resourceTrackerId).toBe('from-record')
+    } finally {
+      tracking.stop()
+    }
+  })
+
 })

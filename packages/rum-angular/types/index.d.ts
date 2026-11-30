@@ -3,7 +3,13 @@ import type { Context } from '@cloudcare/browser-core'
 
 export interface RumPluginApi {
   startView: (
-    options?: string | { name?: string; url?: string; context?: Context }
+    options?: string | {
+      name?: string
+      url?: string
+      context?: Context
+      /** @internal Sent by the Angular router integration. */
+      excludeHashRouteOuterQuery?: boolean
+    }
   ) => void
   addError: (error: unknown, context?: Context) => void
 }
@@ -48,6 +54,8 @@ export interface RumPlugin {
     addError: (error: RumPluginError) => void
     publicApi: RumPluginApi
     rum: RumPluginApi
+    /** Register during onInit to run after configuration validation and before the initial View. */
+    onConfigurationReady?: (callback: () => void) => void
     initConfiguration: {
       trackViewsManually?: boolean
     }

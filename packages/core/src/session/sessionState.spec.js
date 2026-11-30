@@ -2,6 +2,7 @@ import {
   EXPIRED,
   expandSessionState,
   getExpiredSessionState,
+  getSessionExpirationTime,
   isSessionInExpiredState,
   isSessionInNotStartedState,
   isSessionStarted,
@@ -75,6 +76,25 @@ describe('sessionState', () => {
         expire: String(now.getTime() + 1)
       })
     ).toBeFalse()
+  })
+
+  it('should return the earliest natural session expiration time', () => {
+    const created = now.getTime() - SESSION_TIME_OUT_DELAY - 1
+    const inactivityExpiration = now.getTime() + 1000
+
+    expect(
+      getSessionExpirationTime({
+        created: String(created),
+        expire: String(inactivityExpiration)
+      })
+    ).toBe(created + SESSION_TIME_OUT_DELAY)
+    expect(
+      getSessionExpirationTime({
+        created: String(now.getTime()),
+        expire: String(now.getTime() + SESSION_EXPIRATION_DELAY)
+      })
+    ).toBeUndefined()
+    expect(getSessionExpirationTime(getExpiredSessionState())).toBeUndefined()
   })
 
   it('should serialize and deserialize session state', () => {

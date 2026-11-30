@@ -737,13 +737,8 @@ canvas 录制是高成本能力，建议保守使用。
 
 ## 隐私说明
 
-必须注意：
-
-- canvas 像素内容不受普通 DOM masking 自动保护
-
-也就是说：
-
-- 文本节点、表单节点、属性脱敏规则，不会自动作用于 canvas 像素
+- canvas 命中 `mask`、`hidden`、忽略规则或 `shouldMaskNode` 时会跳过整块画布。隐私规则可以从祖先或 Shadow DOM 宿主继承。`allow` 可以覆盖祖先的 `mask`，但不能覆盖 `hidden` 或忽略规则。
+- 默认的 `mask-user-input` 允许录制普通 canvas。录制时会保留画布中的像素，DOM 文本和表单脱敏规则无法识别像素中的文字。
 - 如果 canvas 中绘制了敏感信息，录制后可能会在 replay 中还原出来
 
 因此建议：

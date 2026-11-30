@@ -2,17 +2,17 @@
     "name": "@cloudcare/browser-logs",
     "main": "cjs/index.js",
     "module": "esm/index.js",
-    "version": "3.3.13",
+    "version": "3.3.26",
     "types": "types/index.d.ts",
     "dependencies": {
-        "@cloudcare/browser-core": "3.3.13"
+        "@cloudcare/browser-core": "3.3.26"
     },
     "description": "Guance Browser SDK Logs Package",
     "scripts": {
         "dev": "webpack serve --open --mode=development",
         "build": "run-p build:cjs build:esm build:bundle",
-        "build:cjs": "rm -rf cjs && babel --config-file ./babel.cjs.json --out-dir cjs ./src && npm run replace-build-env cjs",
-        "build:esm": "rm -rf esm && babel --config-file ./babel.esm.json --out-dir esm ./src && npm run replace-build-env esm",
+        "build:cjs": "rm -rf cjs && babel --config-file ./babel.cjs.json --out-dir cjs ./src && npm run replace-build-env cjs && node ../../scripts/strip-source-map-sources-content.js cjs",
+        "build:esm": "rm -rf esm && babel --config-file ./babel.esm.json --out-dir esm ./src && npm run replace-build-env esm && node ../../scripts/optimize-esm.js esm && node ../../scripts/strip-source-map-sources-content.js esm",
         "build:bundle": "rm -rf bundle && webpack --mode=production && npm run check:bundle-contract",
         "check:bundle-contract": "node ../../scripts/check-bundle-property-contract.js bundle/dataflux-logs.js logs",
         "publish:oss:current": "npm run build:bundle && node ./scripts/publish-oss.js current",

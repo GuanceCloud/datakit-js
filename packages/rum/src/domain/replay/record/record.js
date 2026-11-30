@@ -1,3 +1,4 @@
+import { SDKMap } from '@cloudcare/browser-core'
 import {
   timeStampNow,
   getScrollX,
@@ -28,7 +29,7 @@ import {
   SerializationContextStatus,
   getSerializedNodeApproxBytes,
   SERIALIZATION_MAX_NODE_COUNT,
-  SERIALIZATION_MAX_APPROX_BYTES,
+  SERIALIZATION_MAX_APPROX_BYTES
 } from './serialize'
 import { initInputObserver, initObservers } from './observers'
 
@@ -85,10 +86,9 @@ var FULL_SNAPSHOT_SYNCHRONOUS_FINALIZATION_BUDGET_MS = 12
 // record must still fit below the segment layer's 4 MiB pending-raw budget.
 var FULL_SNAPSHOT_SERIALIZATION_MAX_NODE_COUNT =
   SERIALIZATION_MAX_NODE_COUNT * 4
-var FULL_SNAPSHOT_SERIALIZATION_MAX_APPROX_BYTES =
-  SERIALIZATION_MAX_APPROX_BYTES * 4 - 64 * 1024
 var FULL_SNAPSHOT_MAX_RESTART_COUNT = 3
 var FULL_SNAPSHOT_MAX_TOTAL_DURATION_MS = 1000
+var INITIAL_FULL_SNAPSHOT_THROTTLED_SLICE_DELAY_MS = 16
 var FULL_SNAPSHOT_MAX_WALL_DURATION_MS = 30000
 var FULL_SNAPSHOT_MUTATION_QUIET_DELAY_MS = 250
 var REPLAY_MEMORY_BUDGET_BYTES = 48 * 1024 * 1024
@@ -575,8 +575,17 @@ export function record(options) {
     lastReplayTimeAnchorTimestamp = timestamp
     return true
   }
+  function emitPeriodicReplayTimeAnchor() {
+    // Keep the explicit page-exit anchor as the hidden boundary, but do not let
+    // the background timer extend the replay timeline while the Session is no
+    // longer renewed by visible-page activity.
+    if (document.visibilityState !== 'visible') {
+      return
+    }
+    emitReplayTimeAnchor()
+  }
   var replayTimeAnchorIntervalId = setInterval(
-    emitReplayTimeAnchor,
+    emitPeriodicReplayTimeAnchor,
     SESSION_REPLAY_TIME_ANCHOR_INTERVAL
   )
   registerInitializationCleanup(function () {
@@ -1950,10 +1959,11 @@ export function record(options) {
       serializerTask.processedNodeCount + SERIALIZATION_MAX_NODE_COUNT,
       FULL_SNAPSHOT_SERIALIZATION_MAX_NODE_COUNT
     )
-    var maxApproxBytes = Math.min(
-      serializerTask.approxBytes + SERIALIZATION_MAX_APPROX_BYTES,
-      FULL_SNAPSHOT_SERIALIZATION_MAX_APPROX_BYTES
-    )
+    // The byte watermark yields traversal work; it must not reject an entire
+    // baseline just because its DOM and complete CSS exceed the encoder's
+    // backlog watermark. Keep advancing until the snapshot is complete.
+    var maxApproxBytes =
+      serializerTask.approxBytes + SERIALIZATION_MAX_APPROX_BYTES
     var completed = serializerTask.advance(
       deadline,
       maxNodeCount,
@@ -1966,10 +1976,7 @@ export function record(options) {
         (serializerTask.isMaxDepthReached ||
           serializerTask.isMaxNodeComplexityReached ||
           (serializerTask.isMaxNodeCountReached &&
-            maxNodeCount >= FULL_SNAPSHOT_SERIALIZATION_MAX_NODE_COUNT) ||
-          (serializerTask.isMaxApproxBytesReached &&
-            maxApproxBytes >=
-              FULL_SNAPSHOT_SERIALIZATION_MAX_APPROX_BYTES))
+            maxNodeCount >= FULL_SNAPSHOT_SERIALIZATION_MAX_NODE_COUNT))
     }
   }
 
@@ -1981,7 +1988,7 @@ export function record(options) {
       {
         data: {
           height: height,
-          href: window.location.href,
+          href: options.$rGetDocumentUrl ? options.$rGetDocumentUrl() : window.location.href,
           width: width
         },
         type: RecordType.Meta,
@@ -2013,7 +2020,6 @@ export function record(options) {
     // result from an earlier record: only the segment/encoder result for this
     // exact baseline may classify its rejection as transient backpressure.
     lastEmitWasLocallyBackpressured = false
-    var timestamp = baselineRecords[0].timestamp
     var fullSnapshotAccepted
     if (rawEmitBaseline) {
       fullSnapshotAccepted = rawEmitBaseline(baselineRecords) !== false
@@ -2029,13 +2035,6 @@ export function record(options) {
     fullSnapshotWasPublished = true
     currentFullSnapshotPublicationToken.$rPublished = true
 
-    if (window.visualViewport) {
-      rawEmit({
-        data: getVisualViewport(),
-        type: RecordType.VisualViewport,
-        timestamp: timestamp
-      })
-    }
     if (__BUILD_ENV__REPLAY_DEBUG_ENABLED__) {
       updateReplayPerformanceStats({
         fullSnapshotCount: 1,
@@ -2043,6 +2042,18 @@ export function record(options) {
       })
     }
     return true
+  }
+
+  function emitFullSnapshotViewport(timestamp) {
+    if (window.visualViewport) {
+      // Call after leaving the previous replay tree so encoder backpressure
+      // retains this record on the new baseline's normal retry queue.
+      emit({
+        data: getVisualViewport(),
+        type: RecordType.VisualViewport,
+        timestamp: timestamp
+      })
+    }
   }
 
   function invalidateFullSnapshotCanvasBaseline() {
@@ -2222,6 +2233,7 @@ export function record(options) {
       serializerTask.serializedNode
     )
     if (emitFullSnapshot(baselineRecords, fullSnapshotStartedAt)) {
+      emitFullSnapshotViewport(timestamp)
       return { status: 'completed' }
     }
     if (wasLastEmitBackpressured()) {
@@ -2991,6 +3003,14 @@ export function record(options) {
       return
     }
     delay = delay || 0
+    if (
+      pendingFullSnapshotIsInitial &&
+      pendingFullSnapshotActiveDuration > FULL_SNAPSHOT_MAX_TOTAL_DURATION_MS
+    ) {
+      // Finishing the first baseline makes the whole view playable. Keep the
+      // traversal, but leave time for input and paint between its 4 ms slices.
+      delay = Math.max(delay, INITIAL_FULL_SNAPSHOT_THROTTLED_SLICE_DELAY_MS)
+    }
     pendingFullSnapshotTimeout = setTimeout(function () {
       pendingFullSnapshotTimeout = undefined
       if (failPendingFullSnapshotOnTimeout()) {
@@ -3304,6 +3324,7 @@ export function record(options) {
     resetPreviousReplayTreeRecords()
     previousReplayTreeAdmissionActive = false
     captureRecordsAgainstPreviousReplayTree = false
+    emitFullSnapshotViewport(baselineRecords[0].timestamp)
     flushDeferredRecords()
     if (!suppressRecordsUntilFullSnapshot && !recordStopped) {
       takeFullSnapshotCanvasBaseline()
@@ -3321,14 +3342,20 @@ export function record(options) {
   }
 
   function failPendingFullSnapshotOnTimeout() {
+    var elapsedMs = getPerformanceTime() - pendingFullSnapshotStartedAt
     if (
       pendingFullSnapshotTimestamp === undefined ||
-      (pendingFullSnapshotActiveDuration <=
-        FULL_SNAPSHOT_MAX_TOTAL_DURATION_MS &&
-        getPerformanceTime() - pendingFullSnapshotStartedAt <=
-          FULL_SNAPSHOT_MAX_WALL_DURATION_MS)
+      ((pendingFullSnapshotIsInitial ||
+        pendingFullSnapshotActiveDuration <= FULL_SNAPSHOT_MAX_TOTAL_DURATION_MS) &&
+        elapsedMs <= FULL_SNAPSHOT_MAX_WALL_DURATION_MS)
     ) {
       return false
+    }
+    if (pendingFullSnapshotIsInitial) {
+      addTelemetryDebug('initial_full_snapshot_serialization_timeout', {
+        activeDurationMs: Math.round(pendingFullSnapshotActiveDuration),
+        elapsedMs: Math.round(elapsedMs)
+      })
     }
     failOrAbandonFullSnapshot('full_snapshot_serialization_timeout')
     return true
@@ -3793,12 +3820,12 @@ function createEmptyMutationPayload() {
     textsApproxBytes: 0,
     attributesApproxBytes: 0,
     addApproxBytes: [],
-    removesByKey: new Map(),
-    removeApproxBytesByKey: new Map(),
-    textsById: new Map(),
-    textApproxBytesById: new Map(),
-    attributesById: new Map(),
-    attributeApproxBytesById: new Map()
+    removesByKey: new SDKMap(),
+    removeApproxBytesByKey: new SDKMap(),
+    textsById: new SDKMap(),
+    textApproxBytesById: new SDKMap(),
+    attributesById: new SDKMap(),
+    attributeApproxBytesById: new SDKMap()
   }
 }
 
@@ -3990,7 +4017,7 @@ function hasRemoveToAddDependency(
   // A later remove is a new transition when the same node (or an ancestor in
   // the staged add tree) was already paired with this add. Keep sibling removes
   // eligible: one add token can contain nodes moved from several observers.
-  var pairedRemovedNodesByPublicationToken = new Map()
+  var pairedRemovedNodesByPublicationToken = new SDKMap()
   removesAlreadyPairedWithAdds.forEach(function (remove) {
     var removedNode = getMutationRemoveSourceNode(remove)
     if (
@@ -4173,8 +4200,8 @@ function createStructuralMutationComponents(
   wasNodePublishedBeforePendingMutation
 ) {
   var structuralEntries = []
-  var entriesByParentId = new Map()
-  var addEntryIndexByPublicationToken = new Map()
+  var entriesByParentId = new SDKMap()
+  var addEntryIndexByPublicationToken = new SDKMap()
 
   function appendStructuralEntry(type, entry, approxBytes) {
     var entryIndex = structuralEntries.length
@@ -4276,7 +4303,7 @@ function createStructuralMutationComponents(
     }
   })
 
-  var componentsByRoot = new Map()
+  var componentsByRoot = new SDKMap()
   structuralEntries.forEach(function (structuralEntry, entryIndex) {
     var root = findRoot(entryIndex)
     var component = componentsByRoot.get(root)
@@ -4296,7 +4323,7 @@ function createStructuralMutationComponents(
   })
 
   var components = Array.from(componentsByRoot.values())
-  var addComponentByNodeId = new Map()
+  var addComponentByNodeId = new SDKMap()
   components.forEach(function (component) {
     component.adds.forEach(function (addEntry) {
       addComponentByNodeId.set(addEntry.entry.node.id, component)

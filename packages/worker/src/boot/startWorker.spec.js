@@ -1,4 +1,5 @@
 import { startWorker } from './startWorker'
+import { Deflate } from '../domain/deflate'
 
 describe('worker/startWorker', () => {
   let originalBuildEnvVersion
@@ -100,6 +101,29 @@ describe('worker/startWorker', () => {
         trailer: firstTrailer
       })
     )
+  })
+
+  it('releases each write and transfers complete independently decodable streams', async () => {
+    const push = spyOn(Deflate.prototype, 'push').and.callThrough()
+    const chunks = { a: [], b: [] }
+    const trailers = {}
+    const scope = createWorkerScope((message, transfer) => {
+      expect(transfer).toEqual([message.result.buffer, message.trailer.buffer])
+      const delivered = structuredClone(message, { transfer })
+      chunks[delivered.streamId].push(delivered.result)
+      trailers[delivered.streamId] = delivered.trailer
+    })
+    startWorker(scope)
+    const parts = { a: ['你好', '🙂'.repeat(9000), ''], b: ['first', 'second'] }
+    for (const [streamId, index] of [['a', 0], ['b', 0], ['a', 1], ['b', 1], ['a', 2]]) {
+      scope.listener({ data: { action: 'write', streamId, id: index, data: parts[streamId][index] } })
+      expect(push.calls.mostRecent().object.chunks.length).toBe(0)
+    }
+    for (const streamId of Object.keys(chunks)) {
+      const blob = new Blob(chunks[streamId].concat(trailers[streamId]))
+      const decoded = blob.stream().pipeThrough(new DecompressionStream('deflate'))
+      expect(await new Response(decoded).text()).toBe(parts[streamId].join(''))
+    }
   })
 
   it('should send stringified errors when postMessage cannot clone the original error', () => {

@@ -3,18 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <title>web-公网dataway接入方式</title>
-    <!--以下部分为幻灯片特效代码-->
-    <link
-      href="http://fonts.googleapis.com/css?family=PT+Sans+Narrow"
-      rel="stylesheet"
-      type="text/css"
-    />
-    <link href="css/style.css" rel="stylesheet" type="text/css" />
-    <script src="jquery-3.7.1.min.js" type="text/javascript"></script>
-    <script src="js/portfolio.js" type="text/javascript"></script>
-
-    <script src="js/init.js" type="text/javascript"></script>
-    <!--代码结束-->
+    <style>
+      .tools-img:not(.active) { display: none }
+    </style>
   </head>
   <!--
 <script src="https://static.guance.com/browser-sdk/v3/dataflux-rum.js" type="text/javascript"></script>
@@ -103,21 +94,14 @@
     <h1>我的第一张网页</h1>
 
     <video width="320" height="240" controls autoplay>
-      <source src="http://vjs.zencdn.net/v/oceans.mp4" type="video/mp4" />
-      <object data="movie.mp4" width="320" height="240">
-        <embed
-          width="320"
-          height="240"
-          src="http://vjs.zencdn.net/v/oceans.mp4"
-        />
-      </object>
+      <source src="https://vjs.zencdn.net/v/oceans.mp4" type="video/mp4" />
     </video>
 
     <p id="demo"></p>
 
     <script>
       function createError() {
-        $('#download').appendTo({ xx: '11' })
+        throw new Error('index4 demo error')
       }
 
       window.DATAFLUX_RUM &&
@@ -241,7 +225,6 @@
         class="tools-img"
       />
     </div>
-    <img src="/sh.jpg" alt="上海鲜花港 - 郁金香" />
     <script>
       function action() {
         var start = Date.parse(new Date())
@@ -255,57 +238,55 @@
         console.log('done')
       }
 
+      function requestDemoData(url, onSuccess, responseType) {
+        const xhr = new XMLHttpRequest()
+        xhr.open('GET', url)
+        xhr.responseType = responseType || 'text'
+        xhr.onload = function () {
+          if (xhr.status >= 200 && xhr.status < 300) onSuccess(xhr.response)
+        }
+        xhr.send()
+      }
+
+      function showName(data) {
+        if (data) alert(data.name)
+      }
+
       function test() {
-        $.get(
-          'http://192.168.56.1:8080/test',
-          { name: '张三', age: 18 },
-          function (data) {
-            alert(data.name)
-          },
-          'json'
-        )
+        requestDemoData('http://192.168.56.1:8080/test?name=张三&age=18', showName, 'json')
       }
 
       function ddtrace() {
         console.log(Date.now())
-        $.get(
-          'http://172.16.5.9:18060/test/apc?status_code=500',
-          function (data) {
-            console.log(data)
-          }
-        )
+        requestDemoData('http://172.16.5.9:18060/test/apc?status_code=500', console.log)
       }
 
       function ddtrace_5001() {
         console.log(Date.now())
-        $.get('http://172.16.5.9:5001/', function (data) {
-          console.log(data)
-        })
+        requestDemoData('http://172.16.5.9:5001/', console.log)
       }
 
       function ddtrace_local() {
         console.log(Date.now())
-        $.get('http://127.0.0.1:5001/hello', function (data) {
-          console.log(data)
-        })
+        requestDemoData('http://127.0.0.1:5001/hello', console.log)
       }
-    </script>
 
-    <script>
       function get() {
-        $.get(
-          'http://127.0.0.1:8080/telegraf',
-          { name: '张三', age: 18 },
-          function (data) {
-            alert(data.name)
-          },
-          'json'
-        )
+        requestDemoData('http://127.0.0.1:8080/telegraf?name=张三&age=18', showName, 'json')
       }
-    </script>
-    <script>
+
+      const slides = document.querySelectorAll('.tools-img')
+      let currentSlide = 0
+      if (slides.length > 1 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        setInterval(function () {
+          slides[currentSlide].classList.remove('active')
+          currentSlide = (currentSlide + 1) % slides.length
+          slides[currentSlide].classList.add('active')
+        }, 5000)
+      }
+
       function displayDate() {
-        document.getElementById('dddemo').innerHTML = Date()
+        document.getElementById('demo').textContent = Date()
       }
     </script>
   </body>

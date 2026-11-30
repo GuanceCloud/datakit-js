@@ -1,7 +1,7 @@
 import '@angular/compiler'
 import { Component, provideZonelessChangeDetection } from '@angular/core'
 import { bootstrapApplication } from '@angular/platform-browser'
-import { RouterLink, RouterOutlet, provideRouter } from '@angular/router'
+import { RouterLink, RouterOutlet, provideRouter, withHashLocation } from '@angular/router'
 import { angularPlugin } from '../src'
 import {
   provideRumErrorHandler,
@@ -71,7 +71,7 @@ try {
   bootstrapApplication(AppComponent, {
     providers: [
       provideZonelessChangeDetection(),
-      provideRouter(routes),
+      location.hash.startsWith('#/') ? provideRouter(routes, withHashLocation()) : provideRouter(routes),
       provideRumRouter(),
       provideRumErrorHandler()
     ]

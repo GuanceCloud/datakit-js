@@ -5,6 +5,7 @@ import { ONE_SECOND, dateNow, throttle, UUID, assign } from '../helper/tools'
 import { selectCookieStrategy, initCookieStrategy } from './sessionInCookie'
 import {
   getExpiredSessionState,
+  getSessionExpirationTime,
   isSessionInExpiredState,
   isSessionInNotStartedState,
   isSessionStarted
@@ -139,12 +140,17 @@ export function startSessionStore(
   }
 
   function synchronizeSession(sessionState) {
+    const storedSessionExpirationTime = getSessionExpirationTime(sessionState)
     if (isSessionInExpiredState(sessionState)) {
       sessionState = getExpiredSessionState()
     }
     if (hasSessionInCache()) {
       if (isSessionInCacheOutdated(sessionState)) {
-        expireSessionInCache()
+        expireSessionInCache(
+          storedSessionExpirationTime === undefined
+            ? getSessionExpirationTime(sessionCache)
+            : storedSessionExpirationTime
+        )
       } else {
         sessionStateUpdateObservable.notify({
           previousState: sessionCache,
@@ -168,7 +174,12 @@ export function startSessionStore(
           }
         },
         after: function (sessionState) {
-          sessionCache = sessionState
+          // The first read can finish after session history has already started.
+          if (!sessionCache && sessionState[productKey] !== undefined) {
+            renewSessionInCache(sessionState)
+          } else {
+            sessionCache = sessionState
+          }
         }
       },
       sessionStoreStrategy
@@ -195,7 +206,7 @@ export function startSessionStore(
   }
 
   function hasSessionInCache() {
-    return sessionCache[productKey] !== undefined
+    return sessionCache && sessionCache[productKey] !== undefined
   }
 
   function isSessionInCacheOutdated(sessionState) {
@@ -205,9 +216,9 @@ export function startSessionStore(
     )
   }
 
-  function expireSessionInCache() {
+  function expireSessionInCache(sessionExpirationTime) {
     sessionCache = getExpiredSessionState()
-    expireObservable.notify()
+    expireObservable.notify(sessionExpirationTime)
   }
 
   function renewSessionInCache(sessionState) {
@@ -240,33 +251,39 @@ export function startSessionStore(
           if (hasSessionInCache()) {
             expireSessionInCache()
           }
-          sessionCache = sessionState
-          renewObservable.notify()
+          renewSessionInCache(sessionState)
         }
       },
       sessionStoreStrategy
     )
   }
 
-  function forceSession() {
+  function forceSession(onComplete) {
     cancelExpandOrRenewSession()
     let shouldRenew
+    let sessionExpirationTime
     processSessionStoreOperations(
       {
         process: function (sessionState) {
-          if (
+          sessionExpirationTime = getSessionExpirationTime(sessionState)
+          const isInactive =
             isSessionInNotStartedState(sessionState) ||
             isSessionInExpiredState(sessionState)
-          ) {
-            shouldRenew = true
+          // Compare before forcing assigns an id to an untracked session.
+          // A different stored session must renew the local history and View.
+          shouldRenew =
+            isInactive ||
+            (hasSessionInCache() && isSessionInCacheOutdated(sessionState))
+          if (isInactive) {
             sessionState = getExpiredSessionState()
           }
           expandOrRenewSessionState(sessionState, { force: true })
           return sessionState
         },
         after: function (sessionState) {
+          let previousState
           if (!shouldRenew && hasSessionInCache()) {
-            const previousState = sessionCache
+            previousState = sessionCache
             sessionCache = sessionState
             sessionStateUpdateObservable.notify({
               previousState,
@@ -274,10 +291,18 @@ export function startSessionStore(
             })
           } else {
             if (hasSessionInCache()) {
-              expireSessionInCache()
+              expireSessionInCache(
+                sessionExpirationTime === undefined
+                  ? getSessionExpirationTime(sessionCache)
+                  : sessionExpirationTime
+              )
             }
-            sessionCache = sessionState
-            renewObservable.notify()
+            renewSessionInCache(sessionState)
+          }
+          // Run only after persistence and history synchronization succeed.
+          // A renewed session has no previous active state.
+          if (onComplete) {
+            onComplete(previousState)
           }
         }
       },
@@ -303,6 +328,7 @@ export function startSessionStore(
       synchronizeSession(getExpiredSessionState())
     },
     stop: function () {
+      cancelExpandOrRenewSession()
       clearInterval(watchSessionTimeoutId)
     },
     updateSessionState

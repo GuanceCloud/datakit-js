@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Visitor ID WebView Bridge Demo</title>
+  </head>
+  <body>
+    <h1>Visitor ID WebView Bridge Demo</h1>
+    <p>Simulates the App bridge. Real App upload and CN3 persistence require native integration.</p>
+    <form>
+      <label>Case <select name="mode">
+        <option>native</option><option>web</option><option>legacy</option>
+        <option>invalid</option><option>throwing</option><option>denied</option>
+        <option>delayed</option><option>disabled</option>
+      </select></label>
+      <label>SDK <select name="sdk"><option>full</option><option>slim</option></select></label>
+      <button>Run</button>
+    </form>
+    <pre id="result">Running…</pre>
+    <script>
+      var mode = new URLSearchParams(location.search).get('mode') || 'native'
+      var sdk = new URLSearchParams(location.search).get('sdk') === 'slim' ? 'slim' : 'full'
+      document.querySelector('[name="mode"]').value = mode
+      document.querySelector('[name="sdk"]').value = sdk
+      var appId = 'app:visitor-A'
+      var bridgeEvents = []
+      var onBridgeEvent
+      var nativeReads = 0
+      var bridge = {
+        getCapabilities: function () { return '[]' },
+        getAllowedWebViewHosts: function () {
+          return JSON.stringify([mode === 'denied' ? 'denied.invalid' : location.hostname])
+        },
+        getVisitorid: function () {
+          nativeReads++
+          if (mode === 'throwing') throw new Error('Native getter unavailable')
+          if (mode === 'invalid') return 'invalid\n'
+          return appId
+        },
+        sendEvent: function (value) {
+          var event = JSON.parse(value)
+          bridgeEvents.push(event)
+          if (onBridgeEvent) onBridgeEvent(event)
+        }
+      }
+      if (mode === 'legacy' || mode === 'delayed') delete bridge.getVisitorid
+      if (mode !== 'web') window.FTWebViewJavascriptBridge = bridge
+      var originalLocalRecord = localStorage.getItem('_gc_visitor_id')
+      var originalSessionRecord = sessionStorage.getItem('_gc_visitor_id')
+    </script>
+    <script>
+      document.write('<script src="/dataflux-rum' + (sdk === 'slim' ? '-slim' : '') + '.js"><\/script>')
+    </script>
+    <script>
+      var result = window.__visitorIdWebview = { mode: mode, sdk: sdk, checks: [], bridgeEvents: bridgeEvents }
+      function check(name, passed, actual) {
+        result.checks.push({ name: name, passed: !!passed, actual: actual })
+      }
+      function contextId() { return DATAFLUX_RUM.getGlobalContext().visitor_id }
+      function fetchId(query) {
+        return fetch('/__demo/visitor-id/string' + (query || '')).then(function (response) {
+          check('Fetch HTTP 2xx', response.ok, response.status)
+          return response.json()
+        }).then(function (body) { return body.visitorId })
+      }
+      function xhrId() {
+        return new Promise(function (resolve, reject) {
+          var xhr = new XMLHttpRequest()
+          xhr.open('GET', '/__demo/visitor-id/regexp')
+          xhr.onload = function () {
+            check('XHR HTTP 2xx', xhr.status >= 200 && xhr.status < 300, xhr.status)
+            resolve(JSON.parse(xhr.responseText).visitorId)
+          }
+          xhr.onerror = reject
+          xhr.send()
+        })
+      }
+      function waitForResource(query) {
+        return new Promise(function (resolve, reject) {
+          var timeout = setTimeout(function () {
+            onBridgeEvent = undefined
+            reject(new Error('Resource event not received: ' + query))
+          }, 5000)
+          onBridgeEvent = function (event) {
+            if (event.name === 'rum' && event.data.measurement === 'resource' &&
+                event.data.fields.resource_url.indexOf(query) !== -1) {
+              clearTimeout(timeout)
+              onBridgeEvent = undefined
+              resolve(event)
+            }
+          }
+          bridgeEvents.some(function (event) {
+            if (onBridgeEvent) onBridgeEvent(event)
+            return !onBridgeEvent
+          })
+        })
+      }
+      function finish() {
+        result.nativeReads = nativeReads
+        result.passed = !result.error && result.checks.length > 0 && result.checks.every(function (entry) {
+          return entry.passed
+        })
+        document.getElementById('result').textContent = JSON.stringify(result, null, 2)
+      }
+      DATAFLUX_RUM.init({
+        applicationId: 'visitor-id-smoke', datakitOrigin: location.origin,
+        service: 'visitor-id-webview-demo', env: 'local',
+        sessionSampleRate: 100, sessionReplaySampleRate: 0,
+        trackUserInteractions: true, sendContentTypeByJson: true,
+        visitorId: {
+          enabled: mode !== 'disabled', header: 'x-demo-visitor-id',
+          match: [location.origin + '/__demo/visitor-id/'], ttlHours: 24
+        }
+      })
+      Promise.resolve().then(async function () {
+        var initialId = contextId()
+        check('initial ID source', mode === 'disabled' ? initialId === undefined :
+          mode === 'native' ? initialId === appId : /^p[0-9a-f]{32}$/.test(initialId), initialId)
+        var fetchResult = await fetchId()
+        var xhrResult = await xhrId()
+        check('Fetch and XHR match context', fetchResult === (initialId || null) && xhrResult === (initialId || null),
+          { fetch: fetchResult, xhr: xhrResult, context: initialId })
+        DATAFLUX_RUM.resetVisitorId()
+        check('reset ownership', mode === 'native' || mode === 'disabled' ? contextId() === initialId :
+          contextId() !== initialId, contextId())
+        if (mode === 'native' || mode === 'delayed') {
+          var beforeRotationId = contextId()
+          var inFlight = fetchId('?delay=100')
+          appId = 'app:visitor-B'
+          bridge.getVisitorid = function () { nativeReads++; return appId }
+          check('App rotation or delayed readiness', contextId() === appId, contextId())
+          check('request follows App rotation', await fetchId() === appId)
+          check('in-flight header keeps request-time ID', await inFlight === beforeRotationId)
+          var inFlightResource = await waitForResource('delay=100')
+          check('in-flight Resource keeps request-time ID',
+            inFlightResource.data.fields.visitor_id === beforeRotationId,
+            inFlightResource.data.fields.visitor_id)
+        }
+        DATAFLUX_RUM.addError(new Error('visitor-id-webview-' + mode), { visitor_id: 'caller-override' })
+        if (mode !== 'web' && mode !== 'denied') {
+          var errors = bridgeEvents.filter(function (event) {
+            return event.name === 'rum' && event.data.measurement === 'error'
+          })
+          check('RUM bridge context matches manager', errors.length > 0 &&
+            errors[errors.length - 1].data.fields.visitor_id === (mode === 'disabled' ? 'caller-override' : contextId()),
+            errors.length ? errors[errors.length - 1].data.fields.visitor_id : null)
+        }
+        if (mode === 'native' || mode === 'disabled') {
+          check('Web Visitor ID storage unchanged', localStorage.getItem('_gc_visitor_id') === originalLocalRecord &&
+            sessionStorage.getItem('_gc_visitor_id') === originalSessionRecord)
+        }
+        if (mode === 'disabled' || mode === 'denied') check('native getter not called', nativeReads === 0)
+      }).catch(function (error) { result.error = String(error) }).then(finish)
+    </script>
+  </body>
+</html>

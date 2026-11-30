@@ -1,3 +1,4 @@
+import { SDKMap } from '@cloudcare/browser-core'
 import { UUID, assign, deepClone, addTelemetryError } from '@cloudcare/browser-core'
 
 var RESOURCE_TRACKER_HEADER = 'x-rum-resource-id'
@@ -7,7 +8,7 @@ var RESOURCE_TRACKER_ORPHAN_TTL_MS = 5 * 60 * 1000
 var DEBUG_CLONE_MAX_DEPTH = 8
 
 export function createResourceTrackerManager() {
-  var trackers = new Map()
+  var trackers = new SDKMap()
   var flushTrackedResource
 
   return {
@@ -88,9 +89,7 @@ export function createResourceTrackerManager() {
     setFlushTrackedResource: function (handler) {
       flushTrackedResource = handler
     },
-    getTrackerIdFromRequestHeaders: function (requestHeaders) {
-      return getHeaderValue(requestHeaders, RESOURCE_TRACKER_HEADER)
-    }
+    getTrackerIdFromRequestHeaders: getResourceTrackerIdFromHeaders
   }
 
   function getOrCreateTracker(trackerId) {
@@ -232,15 +231,17 @@ function cloneDebugObject(value, depth) {
   return clonedObject
 }
 
-function getHeaderValue(headers, key) {
-  if (!headers || !key) {
+export function getResourceTrackerIdFromHeaders(headers) {
+  if (!headers) {
     return undefined
   }
 
-  var normalizedKey = String(key).toLowerCase()
-
   if (typeof headers.get === 'function') {
-    return headers.get(key) || headers.get(normalizedKey) || undefined
+    try {
+      return headers.get(RESOURCE_TRACKER_HEADER) || undefined
+    } catch {
+      // A record passed to Fetch can itself contain a header named "get".
+    }
   }
 
   if (Array.isArray(headers)) {
@@ -248,7 +249,7 @@ function getHeaderValue(headers, key) {
       var entry = headers[i]
       if (
         Array.isArray(entry) &&
-        String(entry[0]).toLowerCase() === normalizedKey
+        String(entry[0]).toLowerCase() === RESOURCE_TRACKER_HEADER
       ) {
         return entry[1]
       }
@@ -257,7 +258,7 @@ function getHeaderValue(headers, key) {
   }
 
   for (var headerKey in headers) {
-    if (String(headerKey).toLowerCase() === normalizedKey) {
+    if (String(headerKey).toLowerCase() === RESOURCE_TRACKER_HEADER) {
       return headers[headerKey]
     }
   }

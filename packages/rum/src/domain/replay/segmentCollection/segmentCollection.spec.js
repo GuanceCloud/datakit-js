@@ -1,4 +1,5 @@
 import {
+  createHttpRequest,
   LifeCycle,
   LifeCycleEventType,
   Observable,
@@ -25,9 +26,13 @@ import {
 } from '../timeAnchor'
 
 describe('segmentCollection', () => {
+  let originalKeepaliveBudget
   let originalSegmentBytesLimit
 
   beforeEach(() => {
+    // Mock beacons do not produce the browser timing entry that releases their bytes.
+    originalKeepaliveBudget = window.__gcBrowserKeepalive
+    window.__gcBrowserKeepalive = { bytes: 0 }
     jasmine.clock().install()
     jasmine.clock().mockDate(new Date(0))
     originalSegmentBytesLimit = 60000
@@ -35,6 +40,8 @@ describe('segmentCollection', () => {
   })
 
   afterEach(() => {
+    if (originalKeepaliveBudget) window.__gcBrowserKeepalive = originalKeepaliveBudget
+    else delete window.__gcBrowserKeepalive
     jasmine.clock().uninstall()
     setSegmentBytesLimit(originalSegmentBytesLimit)
   })
@@ -92,6 +99,35 @@ describe('segmentCollection', () => {
     }
     return encoder
   }
+
+  it('should deliver a large baseline while later viewport records wait for the encoder', () => {
+    const lifeCycle = new LifeCycle()
+    const send = jasmine.createSpy('send')
+    const reset = jasmine.createSpy('reset')
+    const encoder = createDeferredEncoder()
+    let pendingBytes = 0
+    encoder.write.and.callFake((data) => { pendingBytes += data.length * 2 })
+    encoder.getPendingRawBytesCount = () => pendingBytes
+    const collection = doStartSegmentCollection(lifeCycle, () => ({
+      session: { id: 'large-session' }, view: { id: 'large-view' }
+    }), { send, sendOnExit: jasmine.createSpy('sendOnExit') }, encoder, false, { onReplayResetNeeded: reset })
+    expect(collection.$rAddBaselineRecords([
+      { type: RecordType.Meta, timestamp: 1 },
+      { type: RecordType.Focus, timestamp: 1 },
+      { type: RecordType.FullSnapshot, timestamp: 1, data: { node: { css: 'x'.repeat(5 * 1024 * 1024) } } }
+    ])).toBeTrue()
+    const viewport = { type: RecordType.VisualViewport, timestamp: 2, data: { width: 800, height: 600 } }
+    expect(collection.addRecord(viewport)).toBeFalse()
+    expect(collection.$rWasLastAddRecordBackpressured()).toBeTrue()
+    pendingBytes = 0
+    encoder.resolve(0)
+    jasmine.clock().tick(0)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(reset).not.toHaveBeenCalled()
+    expect(collection.addRecord(viewport)).toBeTrue()
+    expect(collection.addRecord({ type: RecordType.IncrementalSnapshot, timestamp: 3 })).toBeTrue()
+    collection.stop()
+  })
 
   it('should compute segment context from session and view', () => {
     expect(
@@ -169,6 +205,30 @@ describe('segmentCollection', () => {
 
     expect(sendOnExit).toHaveBeenCalledTimes(1)
     expect(send).not.toHaveBeenCalled()
+  })
+
+  it('should leave a pending Replay segment untouched on terminal pagehide', () => {
+    const lifeCycle = new LifeCycle()
+    const encoder = createEncoder()
+    const request = { send: jasmine.createSpy('send'), sendOnExit: jasmine.createSpy('sendOnExit') }
+    const prepare = jasmine.createSpy('prepare')
+    const collection = doStartSegmentCollection(lifeCycle,
+      () => ({ session: { id: 'session-1' }, view: { id: 'view-1' } }),
+      request, encoder, false, { beforePageExitFlush: prepare })
+    collection.addRecord({ type: RecordType.FullSnapshot, timestamp: 10 })
+    lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.PAGE_TERMINATED })
+    expect(prepare).not.toHaveBeenCalled()
+    expect(encoder.finish).not.toHaveBeenCalled()
+    expect(request.send).not.toHaveBeenCalled()
+    expect(request.sendOnExit).not.toHaveBeenCalled()
+    collection.addRecord({ type: RecordType.IncrementalSnapshot, timestamp: 20, data: { source: IncrementalSource.Mutation } })
+    lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.HIDDEN })
+    expect(prepare).toHaveBeenCalledTimes(1)
+    expect(request.send).toHaveBeenCalledTimes(1)
+    expect(request.send.calls.mostRecent().args[0].$rPageHidden).toBeTrue()
+    expect(request.send.calls.mostRecent().args[0].$rKeepalive).toBeTrue()
+    expect(request.sendOnExit).not.toHaveBeenCalled()
+    collection.stop()
   })
 
   it('should prepare pending records before flushing on page exit', () => {
@@ -1243,7 +1303,7 @@ describe('segmentCollection', () => {
     expect(sendOnExit).not.toHaveBeenCalled()
   })
 
-  it('should drain prior retry payloads before rejecting an oversized unload tail', () => {
+  it('should hand an oversized unload tail to transport after draining prior retries', () => {
     const lifeCycle = new LifeCycle()
     const send = jasmine.createSpy('send')
     const sendOnExit = jasmine.createSpy('sendOnExit')
@@ -1280,7 +1340,427 @@ describe('segmentCollection', () => {
 
     expect(drainOnExit).toHaveBeenCalledOnceWith(SEGMENT_BYTES_LIMIT)
     expect(send).not.toHaveBeenCalled()
-    expect(sendOnExit).not.toHaveBeenCalled()
+    expect(sendOnExit).toHaveBeenCalledOnceWith(
+      jasmine.objectContaining({ bytesCount: 50000, $rExitBytesCount: jasmine.any(Number) }),
+      50000
+    )
+  })
+
+  it('should preserve a pending transport chain and admit unload tails without reporting a drop', () => {
+    const telemetryEvents = startFakeTelemetry()
+    try {
+      const lifeCycle = new LifeCycle()
+      const drainOnExit = jasmine.createSpy('drainOnExit').and.returnValue({
+        $rBytesCount: 0, $rAllPayloadsSent: false, $rPending: true
+      })
+      const sendOnExit = jasmine.createSpy('sendOnExit').and.returnValue({
+        $rBytesCount: 0, $rCurrentPayloadSent: false, $rPending: true
+      })
+      const encoder = createDeferredEncoder()
+      const collection = doStartSegmentCollection(lifeCycle,
+        () => ({ session: { id: 'session-1' }, view: { id: 'view-1' } }),
+        { send: jasmine.createSpy('send'), sendOnExit, $rDrainOnExit: drainOnExit }, encoder, false)
+      collection.addRecord({ type: RecordType.FullSnapshot, timestamp: 10 })
+      lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+      collection.addRecord({ type: RecordType.IncrementalSnapshot, timestamp: 20 })
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.UNLOADING })
+      encoder.resolve(0, { rawBytesCount: 100000, output: new Uint8Array(100000), outputBytesCount: 100000 })
+      encoder.resolve(1)
+      expect(sendOnExit).toHaveBeenCalledTimes(2)
+      expect(sendOnExit.calls.allArgs().map(args => args[1])).toEqual([60000, 60000])
+      expect(sendOnExit.calls.allArgs().every(args => args[0].$rIsValid())).toBeTrue()
+      expect(JSON.stringify(telemetryEvents)).not.toContain('page_exit_delivery_budget')
+    } finally {
+      resetTelemetry()
+    }
+  })
+
+  it('keeps a single queue owner during synchronous reentry from beacon', async () => {
+    const lifecycle = new LifeCycle()
+    const encoder = createDeferredEncoder()
+    const accepted = []
+    let reentered = false
+    const exit = () => lifecycle.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.UNLOADING })
+    const fetch = spyOn(window, 'fetch').and.callFake((_url, options) => {
+      const index = options.body.get('index_in_view')
+      if (fetch.calls.count() === 1) return Promise.resolve({ status: 429 })
+      accepted.push(index)
+      return Promise.resolve({ status: 200 })
+    })
+    spyOn(navigator, 'sendBeacon').and.callFake((_url, body) => {
+      accepted.push(body.get('index_in_view'))
+      if (!reentered) {
+        reentered = true
+        exit()
+        encoder.resolve(2)
+      }
+      return true
+    })
+    const request = createHttpRequest('/replay', 60000, 3, () => {})
+    const collection = doStartSegmentCollection(lifecycle, () => ({
+      session: { id: 's' }, view: { id: 'reentrant' }
+    }), request, encoder, false)
+    for (let i = 0; i < 3; i++) {
+      collection.addRecord({ type: i ? RecordType.IncrementalSnapshot : RecordType.FullSnapshot, timestamp: 10 + i })
+      if (i < 2) {
+        lifecycle.notify(LifeCycleEventType.VIEW_CREATED)
+        const bytes = i === 0 ? 36000 : 28000
+        encoder.resolve(i, { rawBytesCount: bytes, output: new Uint8Array(bytes), outputBytesCount: bytes })
+        await Promise.resolve()
+        await Promise.resolve()
+      }
+    }
+    const first = Number(fetch.calls.first().args[1].body.get('index_in_view'))
+    exit()
+    jasmine.clock().tick(1000)
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    expect(accepted.map(Number)).toEqual([first, first + 1, first + 2])
+    expect(request.$rPendingBytes()).toBe(0)
+    collection.stop()
+  })
+
+  it('keeps the queued prefix ahead of a new segment when ordinary fetch reenters unload', async () => {
+    const life = new LifeCycle()
+    const encoder = createDeferredEncoder()
+    const request = createHttpRequest('/replay', 60000, 3, () => {})
+    const collection = doStartSegmentCollection(life, () => ({
+      session: { id: 's' }, view: { id: 'ordinary-reentry' }
+    }), request, encoder, false)
+    const exit = () => life.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.UNLOADING })
+    const attempts = []
+    let first
+    spyOn(window, 'fetch').and.callFake((_url, options) => {
+      const index = Number(options.body.get('index_in_view'))
+      if (first === undefined) first = index
+      const offset = index - first
+      attempts.push(offset)
+      if (offset === 1) {
+        exit()
+        encoder.resolve(3)
+      }
+      return Promise.resolve({ status: offset === 0 ? 429 : offset === 3 ? 400 : 200 })
+    })
+    const beacons = []
+    spyOn(navigator, 'sendBeacon').and.callFake((_url, body) => {
+      beacons.push(Number(body.get('index_in_view')) - first)
+      return true
+    })
+    for (let i = 0; i < 4; i++) {
+      collection.addRecord({ type: i ? RecordType.IncrementalSnapshot : RecordType.FullSnapshot, timestamp: i + 10 })
+      if (i < 3) {
+        life.notify(LifeCycleEventType.VIEW_CREATED)
+        const bytes = [36000, 28000, 3][i]
+        encoder.resolve(i, { rawBytesCount: bytes, outputBytesCount: bytes, output: new Uint8Array(bytes) })
+        await Promise.resolve()
+        await Promise.resolve()
+      }
+    }
+    exit()
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    expect(attempts).toEqual([0, 1, 2, 3])
+    expect(beacons).toEqual([0])
+    expect(request.$rPendingBytes()).toBe(0)
+    collection.stop()
+  })
+
+  for (const status of [200, 400]) {
+    it('keeps the legacy freeze head in the FIFO during synchronous unload with status ' + status, async () => {
+      const life = new LifeCycle()
+      const request = createHttpRequest('/replay', 60000, 3, () => {})
+      const encoder = createDeferredEncoder()
+      const collection = doStartSegmentCollection(life, () => ({
+        session: { id: 's' }, view: { id: 'legacy-freeze-' + status }
+      }), request, encoder, false)
+      const attempts = [], accepted = []
+      const index = body => Number(body.get('start')) - 10
+      const originalRequest = window.Request
+      window.Request = undefined
+      try {
+        spyOn(window, 'fetch').and.callFake((_url, options) => {
+          const i = index(options.body)
+          attempts.push('fetch' + i)
+          if (i !== 0 || status === 200) accepted.push(i)
+          return Promise.resolve({ status: i === 0 ? status : 200 })
+        })
+        spyOn(navigator, 'sendBeacon').and.callFake((_url, body) => {
+          const i = index(body)
+          attempts.push('beacon' + i)
+          if (i === 0) {
+            life.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.UNLOADING })
+            encoder.resolve(1)
+            return false
+          }
+          accepted.push(i)
+          return true
+        })
+        ;[RecordType.FullSnapshot, RecordType.IncrementalSnapshot].forEach((type, i) => {
+          collection.addRecord({ type, timestamp: i + 10 })
+          life.notify(LifeCycleEventType.VIEW_CREATED)
+        })
+        life.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.FROZEN })
+        encoder.resolve(0)
+        await Promise.resolve()
+        await Promise.resolve()
+        expect(attempts).toEqual(status === 200 ? ['beacon0', 'fetch0', 'fetch1'] : ['beacon0', 'fetch0'])
+        expect(accepted).toEqual(status === 200 ? [0, 1] : [])
+        expect(request.$rPendingBytes()).toBe(0)
+      } finally {
+        window.Request = originalRequest
+        collection.stop()
+      }
+    })
+  }
+
+  it('keeps a full exit FIFO ordered when beacon reenters before a refused incremental', async () => {
+    const life = new LifeCycle()
+    const encoder = createDeferredEncoder()
+    const request = createHttpRequest('/replay', 60000, 3, () => {})
+    const collection = doStartSegmentCollection(life, () => ({
+      session: { id: 's' }, view: { id: 'full-exit-reentry' }
+    }), request, encoder, false)
+    const sizes = [1000, 1000]
+    for (let left = 20 * 1024 * 1024 - 2000; left > 0; left -= 40960) {
+      sizes.push(Math.min(left, 40960))
+    }
+    const refused = sizes.length
+    sizes.push(1000, 1000, 1000)
+    function finish(i) {
+      const output = new Uint8Array(sizes[i])
+      encoder.resolve(i, { output, rawBytesCount: output.length, outputBytesCount: output.length })
+    }
+    const accepted = [], attempts = []
+    let refuseFirst
+    const indexOf = body => Number(body.get('start')) - 10
+    spyOn(window, 'fetch').and.callFake((_url, options) => {
+      const i = indexOf(options.body)
+      attempts.push(i)
+      if (i === 0) return new Promise(resolve => { refuseFirst = resolve })
+      if (i !== refused) accepted.push(i)
+      return Promise.resolve({ status: i === refused ? 400 : 200 })
+    })
+    spyOn(navigator, 'sendBeacon').and.callFake((_url, body) => {
+      const i = indexOf(body)
+      attempts.push(i)
+      accepted.push(i)
+      if (i === 1) finish(refused + 1)
+      return true
+    })
+    sizes.forEach((_, i) => {
+      const type = i === 0 || i === refused + 2 ? RecordType.FullSnapshot : RecordType.IncrementalSnapshot
+      expect(collection.addRecord({ type, timestamp: 10 + i })).toBeTrue()
+      life.notify(LifeCycleEventType.VIEW_CREATED)
+      if (i < refused) finish(i)
+    })
+    life.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.UNLOADING })
+    refuseFirst({ status: 429 })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(request.$rPendingBytes()).toBe(20 * 1024 * 1024)
+    finish(refused)
+    finish(refused + 2)
+    jasmine.clock().tick(1000)
+    for (let i = 0; i < sizes.length + 10; i++) await Promise.resolve()
+    const prefix = Array.from({ length: refused }, (_, i) => i)
+    expect(attempts).toEqual([0, ...prefix, refused, refused + 2])
+    expect(accepted).toEqual([...prefix, refused + 2])
+    expect(request.$rPendingBytes()).toBe(0)
+    collection.stop()
+  })
+
+  it('preserves every admitted segment before the queue-full boundary and admits the replacement snapshot', async () => {
+    const life = new LifeCycle()
+    const report = jasmine.createSpy('queue full warning').and.throwError('reporting hook failed')
+    const request = createHttpRequest('/replay', 60000, 3, report)
+    const encoder = createDeferredEncoder()
+    const collection = doStartSegmentCollection(life, () => ({
+      session: { id: 's' }, view: { id: 'queue-full-prefix' }
+    }), request, encoder, false)
+    let unblock, signal
+    const attempts = []
+    spyOn(window, 'fetch').and.callFake((_url, options) => {
+      attempts.push(Number(options.body.get('index_in_view')))
+      if (attempts.length === 2) {
+        signal = options.signal
+        return new Promise(resolve => { unblock = resolve })
+      }
+      return Promise.resolve({ status: 200 })
+    })
+    const output = new Uint8Array(40960)
+    function stage(type, index) {
+      expect(collection.addRecord({ type, timestamp: 10 + index })).toBeTrue()
+      life.notify(LifeCycleEventType.VIEW_CREATED)
+    }
+    const resolve = i => encoder.resolve(i, { output, rawBytesCount: output.length, outputBytesCount: output.length })
+    stage(RecordType.FullSnapshot, 0)
+    resolve(0)
+    await Promise.resolve()
+    await Promise.resolve()
+    for (let i = 1; i <= 515; i++) stage(RecordType.IncrementalSnapshot, i)
+    resolve(1)
+    for (let i = 2; i <= 513; i++) resolve(i)
+    expect(request.$rPendingBytes()).toBe(513 * output.length)
+    resolve(514)
+    resolve(515)
+    expect(signal.aborted).toBeFalse()
+    expect(request.$rPendingBytes()).toBe(513 * output.length)
+    unblock({ status: 200 })
+    for (let i = 0; i < 520; i++) await Promise.resolve()
+    stage(RecordType.FullSnapshot, 516)
+    resolve(516)
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    const relative = attempts.map(index => index - attempts[0])
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(relative).toEqual([...Array(514).keys(), 516])
+    expect(request.$rPendingBytes()).toBe(0)
+    collection.stop()
+  })
+
+  function stageDeferredSegments(types, locked, options) {
+    const life = new LifeCycle()
+    const encoder = createDeferredEncoder()
+    const sent = []
+    const collection = doStartSegmentCollection(life, () => ({
+      session: { id: 's' }, view: { id: 'encoding-order' }
+    }), { send: p => sent.push(Number(p.data.get('start'))) }, encoder, locked, options)
+    types.forEach((type, i) => {
+      expect(collection.addRecord({ type, timestamp: i + 10 })).toBeTrue()
+      life.notify(LifeCycleEventType.VIEW_CREATED)
+    })
+    return { encoder, collection, sent }
+  }
+
+  it('releases encoded segments with a legacy Set that has no values iterator', () => {
+    const { encoder, sent, collection } = stageDeferredSegments(
+      [RecordType.FullSnapshot, RecordType.IncrementalSnapshot], false)
+    const values = Set.prototype.values
+    try {
+      Set.prototype.values = undefined
+      encoder.resolve(1)
+      encoder.resolve(0)
+    } finally {
+      Set.prototype.values = values
+      collection.stop()
+    }
+    expect(sent).toEqual([10, 11])
+  })
+
+  it('only delivers the valid prefix when an earlier encoding fails after a dependent finished', () => {
+    const { FullSnapshot: full, IncrementalSnapshot: inc } = RecordType
+    const { encoder, sent, collection } = stageDeferredSegments([full, inc, inc, inc, full], false)
+    encoder.resolve(0)
+    encoder.resolve(3)
+    expect(sent).toEqual([10])
+    encoder.resolve(2, { error: new Error('encoding failed') })
+    encoder.resolve(1)
+    encoder.resolve(4)
+    expect(sent).toEqual([10, 11, 14])
+    collection.stop()
+  })
+
+  it('requests a replacement when the last invalid dependent releases encoder backpressure', () => {
+    const { FullSnapshot: full, IncrementalSnapshot: inc } = RecordType
+    const reset = jasmine.createSpy('reset')
+    const { encoder, collection, sent } = stageDeferredSegments([full, inc, inc], false, { onReplayResetNeeded: reset })
+    encoder.resolve(0)
+    encoder.getPendingRawBytesCount = () => 100
+    encoder.resolve(1, { error: new Error('encoding failed') })
+    jasmine.clock().tick(0)
+    expect(reset).not.toHaveBeenCalled()
+    encoder.getPendingRawBytesCount = () => 0
+    encoder.resolve(2)
+    jasmine.clock().tick(0)
+    expect(reset).toHaveBeenCalledOnceWith('encoder_error')
+    expect(sent).toEqual([10])
+    collection.stop()
+  })
+
+  for (const unlockEarly of [false, true]) {
+    it('retains the newest locked snapshot when older results finish ' + (unlockEarly ? 'after unlock' : 'before unlock'), () => {
+      const { FullSnapshot: full, IncrementalSnapshot: inc } = RecordType
+      const { encoder, sent, collection } = stageDeferredSegments([full, inc, full, inc], true)
+      encoder.resolve(2)
+      if (unlockEarly) collection.unlockSegment()
+      encoder.resolve(0)
+      encoder.resolve(1)
+      encoder.resolve(3)
+      if (!unlockEarly) collection.unlockSegment()
+      expect(sent).toEqual([12, 13])
+      collection.stop()
+    })
+  }
+
+  it('keeps the prefix before the earliest transport failure even if a later failure is reported first', () => {
+    const life = new LifeCycle()
+    const encoder = createDeferredEncoder()
+    const submitted = []
+    const transport = { send(payload) { submitted.push(payload) } }
+    const collection = doStartSegmentCollection(life, () => ({
+      session: { id: 's' }, view: { id: 'late-prefix' }
+    }), transport, encoder, false)
+    for (let i = 0; i < 5; i++) {
+      collection.addRecord({ type: i ? RecordType.IncrementalSnapshot : RecordType.FullSnapshot, timestamp: i + 10 })
+      life.notify(LifeCycleEventType.VIEW_CREATED)
+    }
+    ;[0, 3, 1, 2].forEach(i => encoder.resolve(i))
+    expect(submitted.map(p => Number(p.data.get('start')))).toEqual([10, 11, 12, 13])
+    submitted[3].$rOnPermanentDrop('queue_full')
+    submitted[2].$rOnPermanentDrop('http_400')
+    encoder.resolve(4)
+    expect(submitted.map(p => p.$rIsValid())).toEqual([true, true, false, false])
+    collection.stop()
+  })
+
+  it('keeps the independent snapshot after a buffered incremental invalidates its generation', () => {
+    const lifecycle = new LifeCycle()
+    const encoder = createDeferredEncoder()
+    const accepted = []
+    spyOn(navigator, 'sendBeacon').and.callFake((_url, body) => {
+      accepted.push(Number(body.get('index_in_view')))
+      if (accepted.length === 2) throw Error('host threw after admission')
+      return true
+    })
+    const fetch = spyOn(window, 'fetch')
+    const collection = doStartSegmentCollection(lifecycle, () => ({
+      session: { id: 's' }, view: { id: 'buffered' }
+    }), createHttpRequest('/replay', 60000, 3, () => {}), encoder, false)
+    const records = [RecordType.FullSnapshot, RecordType.IncrementalSnapshot,
+      RecordType.IncrementalSnapshot, RecordType.FullSnapshot]
+    records.forEach((type, i) => {
+      collection.addRecord({ type, timestamp: 10 + i })
+      if (i < 3) lifecycle.notify(LifeCycleEventType.VIEW_CREATED)
+    })
+    lifecycle.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.UNLOADING })
+    ;[1, 2, 0, 3].forEach(index => encoder.resolve(index))
+    expect(accepted).toEqual([accepted[0], accepted[0] + 1, accepted[0] + 3])
+    expect(fetch).not.toHaveBeenCalled()
+    collection.stop()
+  })
+
+  it('charges an unconfirmed beacon without exhausting the remaining unload budget', () => {
+    const telemetryEvents = startFakeTelemetry()
+    try {
+      const lifeCycle = new LifeCycle()
+      const encoder = createDeferredEncoder()
+      const drainOnExit = () => ({
+        $rBytesCount: 1000, $rAllPayloadsSent: false, $rUnconfirmed: true
+      })
+      const sendOnExit = jasmine.createSpy('sendOnExit').and.returnValue({
+        $rBytesCount: 2000, $rCurrentPayloadSent: false, $rUnconfirmed: true
+      })
+      const collection = doStartSegmentCollection(lifeCycle,
+        () => ({ session: { id: 'session-1' }, view: { id: 'view-1' } }),
+        { send: jasmine.createSpy('send'), sendOnExit, $rDrainOnExit: drainOnExit }, encoder, false)
+      collection.addRecord({ type: RecordType.FullSnapshot, timestamp: 10 })
+      lifeCycle.notify(LifeCycleEventType.VIEW_CREATED)
+      collection.addRecord({ type: RecordType.FullSnapshot, timestamp: 20 })
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.UNLOADING })
+      encoder.resolve(0)
+      encoder.resolve(1)
+      expect(sendOnExit.calls.allArgs().map(args => args[1])).toEqual([59000, 57000])
+      expect(JSON.stringify(telemetryEvents)).not.toContain('page_exit_delivery_budget')
+    } finally {
+      resetTelemetry()
+    }
   })
 
   it('should let a deferred segment finish asynchronously after a normal stop', () => {
@@ -1641,7 +2121,7 @@ describe('segmentCollection', () => {
       timestamp: 20
     })
     segmentCollection.$rBeginMandatoryRecovery()
-    pendingRawBytesCount = 990
+    pendingRawBytesCount = 1000
 
     expect(
       segmentCollection.addRecord({
@@ -1663,7 +2143,7 @@ describe('segmentCollection', () => {
   it('should not exhaust recovery on repeated transient full snapshot backpressure', () => {
     const lifeCycle = new LifeCycle()
     const encoder = createEncoder()
-    let pendingRawBytesCount = 990
+    let pendingRawBytesCount = 1000
     encoder.getPendingRawBytesCount = () => pendingRawBytesCount
     const onReplayResetExhausted = jasmine.createSpy(
       'onReplayResetExhausted'
@@ -1839,7 +2319,7 @@ describe('segmentCollection', () => {
       segmentCollection.addRecord({
         type: RecordType.FullSnapshot,
         timestamp: 10,
-        value: 'x'.repeat(600)
+        value: { toJSON() { throw new Error('invalid snapshot') } }
       })
     ).toBeFalse()
     const writesAfterDroppedSnapshot = encoder.write.calls.count()
@@ -1903,7 +2383,7 @@ describe('segmentCollection', () => {
       segmentCollection.addRecord({
         type: RecordType.FullSnapshot,
         timestamp: 10,
-        value: 'x'.repeat(600)
+        value: { toJSON() { throw new Error('invalid snapshot') } }
       })
     ).toBeFalse()
     jasmine.clock().tick(0)
@@ -2165,7 +2645,7 @@ describe('segmentCollection', () => {
         {
           type: RecordType.FullSnapshot,
           timestamp: 20,
-          value: 'x'.repeat(600)
+          value: { toJSON() { throw new Error('invalid snapshot') } }
         }
       ])
     ).toBeFalse()
@@ -2441,8 +2921,8 @@ describe('segmentCollection', () => {
     jasmine.clock().tick(0)
     expect(onReplayResetNeeded).not.toHaveBeenCalled()
 
-    // Keep the exemption exact: another non-incremental record still protects
-    // the replay chain through the existing baseline recovery.
+    // Other records do not use the anchor reserve. They wait for capacity
+    // without invalidating the already-admitted baseline.
     pendingRawBytesCount = 0
     expect(
       segmentCollection.addRecord({
@@ -2464,7 +2944,8 @@ describe('segmentCollection', () => {
         type: RecordType.IncrementalSnapshot,
         timestamp: 50
       })
-    ).toBeFalse()
+    ).toBeTrue()
+    expect(onReplayResetNeeded).not.toHaveBeenCalled()
   })
 
   it('should reject an oversized same-tag Custom record and invalidate the baseline', () => {
@@ -2734,10 +3215,14 @@ describe('segmentCollection', () => {
     expect(sendOnExit).toHaveBeenCalledTimes(2)
   })
 
-  it('should send only the ordered prefix that fits the unload delivery budget', () => {
+  it('should retain the ordered suffix when only the prefix fits the unload budget', () => {
     const lifeCycle = new LifeCycle()
     const send = jasmine.createSpy('send')
-    const sendOnExit = jasmine.createSpy('sendOnExit')
+    const sendOnExit = jasmine.createSpy('sendOnExit').and.callFake((payload, budget) => {
+      const accepted = payload.$rExitBytesCount <= budget
+      return { $rBytesCount: accepted ? payload.$rExitBytesCount : 0,
+        $rCurrentPayloadSent: accepted, $rPending: !accepted }
+    })
     const onSegmentFlushed = jasmine.createSpy('onSegmentFlushed')
     const encoder = createDeferredEncoder()
     const segmentCollection = doStartSegmentCollection(
@@ -2781,10 +3266,10 @@ describe('segmentCollection', () => {
     encoder.resolve(0, makeEncoderResult(30000))
 
     expect(send).not.toHaveBeenCalled()
-    expect(sendOnExit).toHaveBeenCalledTimes(1)
+    expect(sendOnExit).toHaveBeenCalledTimes(3)
     expect(
       sendOnExit.calls.allArgs().map((args) => args[0].bytesCount)
-    ).toEqual([30000])
+    ).toEqual([30000, 40000, 20000])
     expect(
       onSegmentFlushed.calls.allArgs().map((args) => args[0].start)
     ).toEqual([10, 20, 30])
@@ -2836,7 +3321,7 @@ describe('segmentCollection', () => {
         jasmine.objectContaining({
           message: 'Session Replay record discarded.',
           reason: 'page_exit_delivery_budget',
-          estimated_bytes_count: 12048
+          estimated_bytes_count: sendOnExit.calls.first().args[0].$rExitBytesCount
         })
       )
     } finally {
@@ -2847,7 +3332,11 @@ describe('segmentCollection', () => {
   it('should reserve multipart envelope bytes for every unload segment', () => {
     const lifeCycle = new LifeCycle()
     const send = jasmine.createSpy('send')
-    const sendOnExit = jasmine.createSpy('sendOnExit')
+    const sendOnExit = jasmine.createSpy('sendOnExit').and.callFake((payload, budget) => {
+      const accepted = payload.$rExitBytesCount <= budget
+      return { $rBytesCount: accepted ? payload.$rExitBytesCount : 0,
+        $rCurrentPayloadSent: accepted, $rPending: !accepted }
+    })
     const encoder = createDeferredEncoder()
     const segmentCollection = doStartSegmentCollection(
       lifeCycle,
@@ -2885,10 +3374,18 @@ describe('segmentCollection', () => {
     encoder.resolve(0, encoderResult)
 
     expect(send).not.toHaveBeenCalled()
-    expect(sendOnExit).toHaveBeenCalledTimes(6)
+    expect(sendOnExit).toHaveBeenCalledTimes(8)
     expect(
       sendOnExit.calls.allArgs().map((args) => args[0].bytesCount)
-    ).toEqual([7000, 7000, 7000, 7000, 7000, 7000])
+    ).toEqual([7000, 7000, 7000, 7000, 7000, 7000, 7000, 7000])
+    const calls = sendOnExit.calls.allArgs()
+    for (let i = 0; i < 6; i++) {
+      const [payload, remaining] = calls[i]
+      expect(payload.$rExitBytesCount).toBeGreaterThan(7000)
+      expect(calls[i + 1][1]).toBe(remaining - payload.$rExitBytesCount)
+    }
+    expect(calls[6][0].$rExitBytesCount).toBeGreaterThan(calls[6][1])
+    expect(calls[7][1]).toBe(calls[6][1])
   })
 
   it('should discard in-flight dependents when their full snapshot fails', () => {

@@ -17,8 +17,8 @@ export function isNodeShadowHost(node) {
 export function isNodeShadowRoot(node) {
   var shadowRoot = node
   return (
-    !!shadowRoot.host &&
     shadowRoot.nodeType === Node.DOCUMENT_FRAGMENT_NODE &&
+    !!shadowRoot.host &&
     isElementNode(shadowRoot.host)
   )
 }

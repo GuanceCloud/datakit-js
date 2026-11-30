@@ -7,10 +7,13 @@ import {
   performDraw,
   isNumber,
   getType,
+  buildUrl,
   find,
   isMatchOption,
   matchList,
-  isString
+  isString,
+  isRequest,
+  display
 } from '@cloudcare/browser-core'
 import { DDtraceTracer } from './ddtraceTracer'
 import { SkyWalkingTracer } from './skywalkingTracer'
@@ -35,7 +38,27 @@ export function clearTracingIfNeeded(context) {
   }
 }
 
+function buildTracingOptions(options) {
+  return (options || []).reduce(function (result, option) {
+    if (typeof option.match !== 'string') {
+      result.push(option)
+    } else {
+      try {
+        // The serialized authority ends with a slash even for bare origins.
+        var url = buildUrl(option.match)
+        if (/^https?:$/.test(url.protocol) && !url.username && !url.password) {
+          result.push({ match: url.href, traceType: option.traceType })
+        }
+      } catch (_) {
+        // An invalid URL grants no tracing access.
+      }
+    }
+    return result
+  }, [])
+}
+
 export function startTracer(configuration, sessionManager) {
+  var tracingOptions = buildTracingOptions(configuration.allowedTracingUrls)
   return {
     clearTracingIfNeeded: clearTracingIfNeeded,
     traceFetch: function (context) {
@@ -45,7 +68,7 @@ export function startTracer(configuration, sessionManager) {
         sessionManager,
         function (tracingHeaders) {
           if (
-            context.input instanceof Request &&
+            isRequest(context.input) &&
             (!context.init || !context.init.headers)
           ) {
             context.input = new Request(context.input)
@@ -78,7 +101,8 @@ export function startTracer(configuration, sessionManager) {
             )
             context.init.headers = headersMap
           }
-        }
+        },
+        tracingOptions
       )
     },
     traceXhr: function (context, xhr) {
@@ -90,7 +114,8 @@ export function startTracer(configuration, sessionManager) {
           each(tracingHeaders, function (value, name) {
             xhr.setRequestHeader(name, value)
           })
-        }
+        },
+        tracingOptions
       )
     }
   }
@@ -100,14 +125,15 @@ export function injectHeadersIfTracingAllowed(
   configuration,
   context,
   sessionManager,
-  inject
+  inject,
+  tracingOptions = buildTracingOptions(configuration.allowedTracingUrls)
 ) {
   const session = sessionManager.findTrackedSession()
   if (!session && !configuration.allowTraceHeaderWithoutSession) {
     return
   }
   var tracingOption = find(
-    configuration.allowedTracingUrls,
+    tracingOptions,
     function (tracingOption) {
       return matchList([tracingOption.match], context.url, true)
     }
@@ -160,6 +186,17 @@ export function injectHeadersIfTracingAllowed(
     if (getType(result) === 'object') {
       each(result, function (value, key) {
         if (getType(value) === 'string') {
+          if (
+            context.visitorId &&
+            configuration.visitorId &&
+            configuration.visitorId.enabled &&
+            key.toLowerCase() === configuration.visitorId.header
+          ) {
+            display.warn(
+              'injectTraceHeader cannot overwrite the SDK-managed Visitor ID header.'
+            )
+            return
+          }
           headers[key] = value
         }
       })

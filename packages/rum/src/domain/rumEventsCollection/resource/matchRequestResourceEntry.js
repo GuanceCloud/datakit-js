@@ -22,7 +22,7 @@ export function createRequestResourceEntryMatcher() {
 
   return {
     matchRequestResourceEntry: function (request) {
-      if (!performance || !('getEntriesByName' in performance)) {
+      if (!window.performance || typeof performance.getEntriesByName !== 'function') {
         return
       }
       var sameNameEntries = performance.getEntriesByName(request.url, 'resource')
@@ -32,7 +32,7 @@ export function createRequestResourceEntryMatcher() {
       }
 
       var candidates = filter(sameNameEntries, function (entry) {
-        return !alreadyMatchedEntries.has(entry)
+        return entry.initiatorType !== 'fetch' && !alreadyMatchedEntries.has(entry)
       })
       candidates = filter(candidates, function (entry) {
         return (

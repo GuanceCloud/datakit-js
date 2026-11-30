@@ -146,7 +146,7 @@ describe('segment', () => {
     expect(flushResult.error).toBe(footerError)
   })
 
-  it('should reject an oversized record before writing it to the encoder', () => {
+  it('should retain the oversized incremental record protection', () => {
     const encoder = {
       isEmpty: () => true,
       write: jasmine.createSpy('write'),
@@ -162,7 +162,7 @@ describe('segment', () => {
     })
 
     const result = segment.addRecord(
-      { type: RecordType.FullSnapshot, timestamp: 20 },
+      { type: RecordType.IncrementalSnapshot, timestamp: 20 },
       () => {},
       100,
       10
@@ -621,7 +621,7 @@ describe('segment', () => {
       write: jasmine.createSpy('write'),
       finish: jasmine.createSpy('finish'),
       estimateEncodedBytesCount: () => 11,
-      getPendingRawBytesCount: () => 990
+      getPendingRawBytesCount: () => 1000
     }
     const segment = createSegment({
       encoder,
@@ -710,13 +710,38 @@ describe('segment', () => {
     expect(encoder.write).toHaveBeenCalledTimes(1)
   })
 
+  it('should admit a complete snapshot larger than the backlog watermark and wait for its encoder write', () => {
+    let pendingBytes = 0
+    const writes = []
+    const callbacks = []
+    const encoder = {
+      write(data, callback) { writes.push(data); callbacks.push(callback); pendingBytes += data.length * 2 },
+      finish: jasmine.createSpy('finish'),
+      estimateEncodedBytesCount: () => 1,
+      getPendingRawBytesCount: () => pendingBytes
+    }
+    const segment = createSegment({ encoder, creationReason: 'initial', context: { view: { id: 'large-view' } } })
+    const record = { type: RecordType.FullSnapshot, timestamp: 20, data: { node: { type: 1, tagName: 'style', attributes: { _cssText: 'x'.repeat(5 * 1024 * 1024) } } } }
+    const limit = 4 * 1024 * 1024
+    expect(segment.addRecord(record, () => {}, 60000, limit).status).toBe('added')
+    expect(JSON.parse(writes[0] + ']}').records[0]).toEqual(record)
+    const stringify = spyOn(JSON, 'stringify').and.callThrough()
+    expect(segment.addRecord(record, () => {}, 60000, limit).status).toBe('encoder_backpressure')
+    expect(stringify).not.toHaveBeenCalled()
+    expect(writes.length).toBe(1)
+    pendingBytes = 0
+    callbacks[0](1)
+    expect(segment.addRecord({ type: RecordType.IncrementalSnapshot, timestamp: 30 }, () => {}, 60000, limit).status).toBe('added')
+    expect(segment.addRecord(record, () => {}, 60000, limit).status).toBe('added')
+  })
+
   it('should not let a full snapshot bypass the encoder backlog limit', () => {
     const encoder = {
       isEmpty: () => true,
       write: jasmine.createSpy('write'),
       finish: jasmine.createSpy('finish'),
       estimateEncodedBytesCount: () => 11,
-      getPendingRawBytesCount: () => 990
+      getPendingRawBytesCount: () => 1000
     }
     const segment = createSegment({
       encoder,

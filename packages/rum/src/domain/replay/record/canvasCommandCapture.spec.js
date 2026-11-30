@@ -2448,4 +2448,55 @@ describe('replay/record/canvasCommandCapture', () => {
     expect(events[0].completedAt).toBe(145)
     expect(events[0].timestamp).toBe(145)
   })
+
+  it('excludes drawing commands captured or flushed inside a hidden shadow host', () => {
+    const context = createFakeContext()
+    const host = document.createElement('div')
+    host.attachShadow({ mode: 'open' }).appendChild(context.canvas)
+    const emit = jasmine.createSpy()
+    const requestSnapshotFallback = jasmine.createSpy()
+    const recorder = createCanvas2DCommandRecorder({
+      emit, requestSnapshotFallback, requestAnimationFrameImpl: () => 1
+    })
+    try {
+      recorder.patchContext(context)
+      context.beginPath()
+      host.classList.add('gc-privacy-hidden')
+      recorder.flush()
+      context.moveTo(1, 2)
+      host.classList.remove('gc-privacy-hidden')
+      recorder.flush()
+      expect(emit).not.toHaveBeenCalled()
+      context.lineTo(3, 4)
+      recorder.flush()
+      expect(requestSnapshotFallback).toHaveBeenCalled()
+      expect(emit).not.toHaveBeenCalled()
+    } finally {
+      recorder.stop()
+    }
+  })
+
+  it('drops text commands when a tracked canvas becomes private before capture or flush', () => {
+    const context = createFakeContext()
+    const emit = jasmine.createSpy('emit')
+    const recorder = createCanvas2DCommandRecorder({
+      emit,
+      configuration: { shouldMaskNode: node => node === context.canvas && privateCanvas },
+      requestAnimationFrameImpl: () => 1
+    })
+    let privateCanvas = false
+    try {
+      recorder.patchContext(context)
+      context.fillText('before', 0, 0)
+      privateCanvas = true
+      recorder.flush()
+      context.strokeText('during', 0, 0)
+      privateCanvas = false
+      recorder.flush()
+      expect(emit).not.toHaveBeenCalled()
+    } finally {
+      recorder.stop()
+    }
+  })
+
 })

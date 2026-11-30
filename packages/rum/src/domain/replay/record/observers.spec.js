@@ -75,6 +75,27 @@ describe('replay/record/observers', () => {
     }
   })
 
+  it('preserves XHTML button updates and masks range updates under mask-user-input', () => {
+    const doc = new DOMParser().parseFromString(
+      '<html xmlns="http://www.w3.org/1999/xhtml"><input type="button"/><input type="range"/></html>',
+      'application/xhtml+xml'
+    )
+    const [button, range] = doc.getElementsByTagName('input')
+    const callback = jasmine.createSpy('input')
+    const stop = initInputObserver(callback, { defaultPrivacyLevel: NodePrivacyLevel.MASK_USER_INPUT }, doc)
+    try {
+      setSerializedNodeId(button, 1)
+      setSerializedNodeId(range, 2)
+      button.value = 'Continue'
+      range.value = '77'
+      button.dispatchEvent(new Event('change', { bubbles: true }))
+      range.dispatchEvent(new Event('change', { bubbles: true }))
+      expect(callback.calls.allArgs()).toEqual([[{ id: 1, text: 'Continue' }], [{ id: 2, text: '***' }]])
+    } finally {
+      stop()
+    }
+  })
+
   it('should ignore non-input private form tags', () => {
     const output = document.createElement('output')
     document.body.appendChild(output)

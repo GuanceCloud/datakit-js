@@ -16,6 +16,7 @@ describe('skywalkingTracer', () => {
     expect(tracer.getTraceId()).toEqual(jasmine.any(String))
     const sw8 = tracer.makeTracingHeaders().sw8
 
+    expect(atob(sw8.split('-')[6])).toBe(window.location.pathname)
     expect(sw8.startsWith('1-')).toBeTrue()
     expect(sw8).toContain(btoa('app-1_rum_prod'))
   })

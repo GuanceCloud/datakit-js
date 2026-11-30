@@ -12,6 +12,8 @@ export var commonTags = {
   user_name: 'user.name',
   session_id: 'session.id',
   session_type: 'session.type',
+  synthetics_test_id: 'synthetics.test_id',
+  synthetics_result_id: 'synthetics.result_id',
   session_is_forced: 'session.is_forced_session',
   session_sampling: 'session.is_sampling',
   is_signin: 'user.is_signin',
@@ -52,6 +54,16 @@ export var commonFields = {
     '_gc.configuration.session_replay_on_error_sample_rate',
   drift: '_gc.drift'
 }
+// Most intake names mirror the nested field name. Keep exceptions explicit
+// and expand these fixed schemas once, preserving their field order.
+function appendFieldPaths(fields, root, prefix, paths) {
+  paths.forEach(function (path) {
+    var key = typeof path === 'string' ? path : path[0]
+    fields[prefix + key] = root + '.' + (typeof path === 'string' ? path : path[1])
+  })
+  return fields
+}
+
 export var dataMap = {
   view: {
     type: RumEventType.VIEW,
@@ -61,7 +73,7 @@ export var dataMap = {
       view_apdex_level: 'view.apdex_level',
       view_privacy_replay_level: 'privacy.replay_level'
     },
-    fields: {
+    fields: appendFieldPaths({
       view_update_time: '_gc.view_update_time',
       sampled_for_replay: 'session.sampled_for_replay',
       sampled_for_error_replay: 'session.sampled_for_error_replay',
@@ -73,36 +85,34 @@ export var dataMap = {
       view_error_count: 'view.error.count',
       view_resource_count: 'view.resource.count',
       view_long_task_count: 'view.long_task.count',
-      view_action_count: 'view.action.count',
-      first_contentful_paint: 'view.first_contentful_paint',
-      largest_contentful_paint: 'view.largest_contentful_paint',
-      largest_contentful_paint_element_selector:
-        'view.largest_contentful_paint_element_selector',
-      cumulative_layout_shift: 'view.cumulative_layout_shift',
-      cumulative_layout_shift_time: 'view.cumulative_layout_shift_time',
-      cumulative_layout_shift_target_selector:
-        'view.cumulative_layout_shift_target_selector',
-      first_input_delay: 'view.first_input_delay',
-      loading_time: 'view.loading_time',
-      dom_interactive: 'view.dom_interactive',
-      dom_content_loaded: 'view.dom_content_loaded',
-      dom_complete: 'view.dom_complete',
-      load_event: 'view.load_event',
-      first_input_time: 'view.first_input_time',
-      first_input_target_selector: 'view.first_input_target_selector',
-      first_paint_time: 'view.fpt',
-      interaction_to_next_paint: 'view.interaction_to_next_paint',
-      interaction_to_next_paint_target_selector:
-        'view.interaction_to_next_paint_target_selector',
-      resource_load_time: 'view.resource_load_time',
-      time_to_interactive: 'view.tti',
-      dom: 'view.dom',
-      dom_ready: 'view.dom_ready',
-      time_spent: 'view.time_spent',
-      first_byte: 'view.first_byte',
-      frustration_count: 'view.frustration.count',
-      custom_timings: 'view.custom_timings'
-    }
+      view_action_count: 'view.action.count'
+    }, 'view', '', [
+      'first_contentful_paint',
+      'largest_contentful_paint',
+      'largest_contentful_paint_element_selector',
+      'cumulative_layout_shift',
+      'cumulative_layout_shift_time',
+      'cumulative_layout_shift_target_selector',
+      'first_input_delay',
+      'loading_time',
+      'dom_interactive',
+      'dom_content_loaded',
+      'dom_complete',
+      'load_event',
+      'first_input_time',
+      'first_input_target_selector',
+      ['first_paint_time', 'fpt'],
+      'interaction_to_next_paint',
+      'interaction_to_next_paint_target_selector',
+      'resource_load_time',
+      ['time_to_interactive', 'tti'],
+      'dom',
+      'dom_ready',
+      'time_spent',
+      'first_byte',
+      ['frustration_count', 'frustration.count'],
+      'custom_timings'
+    ])
   },
   resource: {
     type: RumEventType.RESOURCE,
@@ -114,35 +124,37 @@ export var dataMap = {
       resource_status_group: 'resource.status_group',
       resource_method: 'resource.method'
     },
-    fields: {
-      duration: 'resource.duration',
-      resource_size: 'resource.size',
-      resource_url: 'resource.url',
-      resource_url_host: 'resource.url_host',
-      resource_url_path: 'resource.url_path',
-      resource_url_path_group: 'resource.url_path_group',
-      resource_url_query: 'resource.url_query',
-      resource_delivery_type: 'resource.delivery_type',
-      resource_type: 'resource.type',
-      resource_protocol: 'resource.protocol',
-      resource_encode_size: 'resource.encoded_body_size',
-      resource_decode_size: 'resource.decoded_body_size',
-      resource_transfer_size: 'resource.transfer_size',
-      resource_render_blocking_status: 'resource.render_blocking_status',
-      resource_dns: 'resource.dns',
-      resource_tcp: 'resource.tcp',
-      resource_ssl: 'resource.ssl',
-      resource_ttfb: 'resource.ttfb',
-      resource_trans: 'resource.trans',
-      resource_redirect: 'resource.redirect',
-      resource_first_byte: 'resource.firstbyte',
-      resource_dns_time: 'resource.dns_time',
-      resource_download_time: 'resource.download_time',
-      resource_first_byte_time: 'resource.first_byte_time',
-      resource_connect_time: 'resource.connect_time',
-      resource_ssl_time: 'resource.ssl_time',
-      resource_redirect_time: 'resource.redirect_time'
-    }
+    fields: appendFieldPaths({
+      duration: 'resource.duration'
+    }, 'resource', 'resource_', [
+      'duration_source',
+      'size',
+      'url',
+      'url_host',
+      'url_path',
+      'url_path_group',
+      'url_query',
+      'delivery_type',
+      'type',
+      'protocol',
+      ['encode_size', 'encoded_body_size'],
+      ['decode_size', 'decoded_body_size'],
+      'transfer_size',
+      'render_blocking_status',
+      'dns',
+      'tcp',
+      'ssl',
+      'ttfb',
+      'trans',
+      'redirect',
+      ['first_byte', 'firstbyte'],
+      'dns_time',
+      'download_time',
+      'first_byte_time',
+      'connect_time',
+      'ssl_time',
+      'redirect_time'
+    ])
   },
   error: {
     type: RumEventType.ERROR,

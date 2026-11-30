@@ -54,6 +54,10 @@ export function startCanvasCommandCapture(options) {
     }
   }
 
+  function getRecordingDecision(canvas) {
+    return getReplayCanvasRecordingDecision(configuration, canvas)
+  }
+
   var emit = options.emit
   var now = __BUILD_ENV__REPLAY_DEBUG_ENABLED__
     ? options.now || Date.now
@@ -737,10 +741,7 @@ export function startCanvasCommandCapture(options) {
       return
     }
 
-    var recordingDecision = getReplayCanvasRecordingDecision(
-      configuration,
-      canvas
-    )
+    var recordingDecision = getRecordingDecision(canvas)
     if (recordingDecision === false) {
       state.$rDirty = false
       state.$rReason = undefined
@@ -904,10 +905,7 @@ export function startCanvasCommandCapture(options) {
     }
     var canvas = context.canvas
     var state = getFallbackState(canvas)
-    var recordingDecision = getReplayCanvasRecordingDecision(
-      configuration,
-      canvas
-    )
+    var recordingDecision = getRecordingDecision(canvas)
     if (recordingDecision === false) {
       clearFallbackTimer(state)
       state.$rDirty = false
@@ -1002,15 +1000,13 @@ export function startCanvasCommandCapture(options) {
   var recorder =
     (__BUILD_ENV__REPLAY_DEBUG_ENABLED__ && options.commandRecorder) ||
     createCanvas2DCommandRecorder({
+      configuration: configuration,
       shouldRecordContext: function (context) {
         return (
           context &&
           context.canvas &&
           !isReplayInternalCanvas(context.canvas) &&
-          getReplayCanvasRecordingDecision(
-            configuration,
-            context.canvas
-          ) !== false
+          getRecordingDecision(context.canvas) !== false
         )
       },
       getCanvasId: function (context) {
@@ -1360,7 +1356,7 @@ export function startCanvasCommandCapture(options) {
       foundUnseenCanvas = true
       if (
         stopped ||
-        getReplayCanvasRecordingDecision(configuration, canvas) === false
+        getRecordingDecision(canvas) === false
       ) {
         return
       }
@@ -1474,10 +1470,7 @@ export function startCanvasCommandCapture(options) {
         continue
       }
       canvasId = getSerializedNodeId(canvas)
-      recordingDecision = getReplayCanvasRecordingDecision(
-        configuration,
-        canvas
-      )
+      recordingDecision = getRecordingDecision(canvas)
       if (
         (!canvasId && canvasId !== 0) ||
         initialSnapshotCanvases.has(canvas) ||
@@ -1639,7 +1632,7 @@ export function startCanvasCommandCapture(options) {
       !isReplayInternalCanvas(this)
     if (
       shouldRecordContext &&
-      getReplayCanvasRecordingDecision(configuration, this) === false
+      getRecordingDecision(this) === false
     ) {
       shouldRecordContext = false
     }

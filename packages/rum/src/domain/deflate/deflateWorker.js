@@ -1,5 +1,6 @@
 import {
   display,
+  monitor,
   includes,
   setTimeout,
   clearTimeout,
@@ -10,6 +11,7 @@ import {
 
 export var INITIALIZATION_TIME_OUT_DELAY = 10 * ONE_SECOND
 var workerObjectUrls = new WeakMap()
+const logWorkerError = monitor((...args) => display.error(...args))
 
 export function createDeflateWorker(configuration) {
   if (configuration.workerUrl) {
@@ -56,7 +58,8 @@ export function createDeflateWorkerController() {
     configuration,
     source,
     onInitializationFailure,
-    createDeflateWorkerImpl
+    createDeflateWorkerImpl,
+    onInitializationSuccess
   ) {
     if (!__BUILD_ENV__REPLAY_DEBUG_ENABLED__) {
       createDeflateWorkerImpl = createDeflateWorker
@@ -69,11 +72,17 @@ export function createDeflateWorkerController() {
     switch (state.status) {
       case DeflateWorkerStatus.Loading:
         state.initializationFailureCallbacks.push(onInitializationFailure)
+        if (onInitializationSuccess) {
+          state.initializationSuccessCallbacks.push(onInitializationSuccess)
+        }
         return state.worker
       case DeflateWorkerStatus.Initialized:
+        if (onInitializationSuccess) {
+          onInitializationSuccess()
+        }
         return state.worker
       case DeflateWorkerStatus.Error:
-        onInitializationFailure()
+        onInitializationFailure(state.message)
         return undefined
     }
   }
@@ -133,7 +142,8 @@ export function createDeflateWorkerController() {
         worker: worker,
         stop: stop,
         initializationTimeoutId: undefined,
-        initializationFailureCallbacks: []
+        initializationFailureCallbacks: [],
+        initializationSuccessCallbacks: []
       }
 
       errorListener = addEventListener(worker, 'error', function (error) {
@@ -163,21 +173,26 @@ export function createDeflateWorkerController() {
 
   function onTimeout(source) {
     if (state.status === DeflateWorkerStatus.Loading) {
-      const loadingState = state
-      display.error(
+      logWorkerError(
         source +
           ' failed to start: a timeout occurred while initializing the Worker'
       )
-      loadingState.stop()
-      state = { status: DeflateWorkerStatus.Error }
-      loadingState.initializationFailureCallbacks.forEach(function (callback) {
-        callback()
-      })
+      failWorker('Compression Worker handshake timed out after 10 seconds.')
+    }
+  }
+
+  function failWorker(message) {
+    const loading = state
+    state = { status: DeflateWorkerStatus.Error, message }
+    if (loading.status === DeflateWorkerStatus.Loading) {
+      loading.stop()
+      loading.initializationFailureCallbacks.forEach(callback => callback(message))
     }
   }
 
   function onInitialized(version) {
     if (state.status === DeflateWorkerStatus.Loading) {
+      var callbacks = state.initializationSuccessCallbacks
       clearTimeout(state.initializationTimeoutId)
       revokeDeflateWorkerObjectUrl(state.worker)
       state = {
@@ -186,13 +201,14 @@ export function createDeflateWorkerController() {
         version: version,
         stop: state.stop
       }
+      callbacks.forEach(function (callback) { callback() })
     }
   }
 
   function onError(configuration, source, error, streamId) {
+    const detail = typeof error === 'string' ? error : error?.message
     if (state.status === DeflateWorkerStatus.Loading) {
-      const loadingState = state
-      display.error(
+      logWorkerError(
         source +
           ' failed to start: an error occurred while creating the Worker:',
         error
@@ -209,15 +225,11 @@ export function createDeflateWorkerController() {
         } else {
           baseMessage = 'Please make sure CSP is correctly configured.'
         }
-        display.error(baseMessage)
+        logWorkerError(baseMessage)
       } else {
         addTelemetryError(error)
       }
-      loadingState.stop()
-      state = { status: DeflateWorkerStatus.Error }
-      loadingState.initializationFailureCallbacks.forEach(function (callback) {
-        callback()
-      })
+      failWorker(detail || 'The compression Worker reported an error during its handshake.')
     } else {
       addTelemetryError(error, {
         worker_version:
@@ -225,7 +237,7 @@ export function createDeflateWorkerController() {
         stream_id: streamId
       })
       if (state.status === DeflateWorkerStatus.Nil) {
-        state = { status: DeflateWorkerStatus.Error }
+        failWorker(detail || 'Unable to create the compression Worker.')
       }
     }
   }
@@ -246,13 +258,15 @@ export function startDeflateWorker(
   configuration,
   source,
   onInitializationFailure,
-  createDeflateWorkerImpl
+  createDeflateWorkerImpl,
+  onInitializationSuccess
 ) {
   return sharedDeflateWorkerController.start(
     configuration,
     source,
     onInitializationFailure,
-    createDeflateWorkerImpl
+    createDeflateWorkerImpl,
+    onInitializationSuccess
   )
 }
 

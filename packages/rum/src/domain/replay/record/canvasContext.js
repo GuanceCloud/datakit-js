@@ -1,3 +1,20 @@
+import { PRIVACY_ATTR_NAME } from '../../../constants'
+import { getNodePrivacyLevel, shouldMaskNode } from './privacy'
+
+// Most drawing commands have no privacy-marked ancestor. Native matching
+// skips unrelated ancestors on that hot path, including for an allowed canvas.
+var privacySelector =
+  `[${PRIVACY_ATTR_NAME}],.gc-privacy-hidden,.gc-privacy-mask,.gc-privacy-mask-user-input,.gc-privacy-allow,input,base,script,link,meta`
+
+export function isCanvasPrivate(canvas, configuration) {
+  try {
+    var level = getNodePrivacyLevel(canvas, configuration.defaultPrivacyLevel, undefined, privacySelector)
+    return shouldMaskNode(configuration, canvas, level)
+  } catch (_) {
+    return true
+  }
+}
+
 var contextTypeByCanvas = new WeakMap()
 var replayInternalCanvases = new WeakSet()
 
@@ -58,6 +75,7 @@ export function isWebGLReplayCanvas(canvas) {
 
 export function getReplayCanvasRecordingDecision(configuration, canvas) {
   try {
+    if (isCanvasPrivate(canvas, configuration)) return false
     return configuration.shouldRecordCanvas
       ? configuration.shouldRecordCanvas(canvas)
       : true

@@ -26,6 +26,9 @@ describe('syntheticsWorkerValues', () => {
     deleteCookie(SYNTHETICS_INJECTS_RUM_COOKIE_NAME)
     deleteCookie(SYNTHETICS_TEST_ID_COOKIE_NAME)
     deleteCookie(SYNTHETICS_RESULT_ID_COOKIE_NAME)
+    ;[SYNTHETICS_TEST_ID_COOKIE_NAME, SYNTHETICS_RESULT_ID_COOKIE_NAME].forEach(name => {
+      document.cookie = name + '=; Max-Age=0; path=/'
+    })
   })
 
   it('should expose synthetics cookie names', () => {
@@ -60,5 +63,20 @@ describe('syntheticsWorkerValues', () => {
     expect(willSyntheticsInjectRum()).toBeTrue()
     expect(getSyntheticsTestId()).toBe('cookie-test-id')
     expect(getSyntheticsResultId()).toBe('cookie-result-id')
+  })
+
+  it('should read public cookie names injected directly by browser-test runners', () => {
+    delete window._GUANCE_SYNTHETICS_PUBLIC_ID
+    delete window._GUANCE_SYNTHETICS_RESULT_ID
+    document.cookie = SYNTHETICS_TEST_ID_COOKIE_NAME + '=public-task; path=/'
+    document.cookie = SYNTHETICS_RESULT_ID_COOKIE_NAME + '=public-result; path=/'
+    setCookie(SYNTHETICS_TEST_ID_COOKIE_NAME, 'old-task', 60000)
+    setCookie(SYNTHETICS_RESULT_ID_COOKIE_NAME, 'old-result', 60000)
+    expect(getSyntheticsTestId()).toBe('public-task')
+    expect(getSyntheticsResultId()).toBe('public-result')
+    window._GUANCE_SYNTHETICS_PUBLIC_ID = 'global-task'
+    window._GUANCE_SYNTHETICS_RESULT_ID = 'global-result'
+    expect(getSyntheticsTestId()).toBe('global-task')
+    expect(getSyntheticsResultId()).toBe('global-result')
   })
 })

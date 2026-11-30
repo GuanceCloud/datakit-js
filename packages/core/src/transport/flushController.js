@@ -1,7 +1,7 @@
 import { Observable } from '../helper/observable'
 import { clearTimeout, setTimeout } from '../helper/timer'
 
-// type FlushReason = PageExitReason | 'duration_limit' | 'bytes_limit' | 'messages_limit' | 'session_expire'
+// type FlushReason = PageExitReason | 'duration_limit' | 'bytes_limit' | 'messages_limit' | 'session_expire' | 'view_created'
 
 /**
  * Returns a "flush controller", responsible of notifying when flushing a pool of pending data needs
@@ -13,23 +13,40 @@ export function createFlushController({
   bytesLimit,
   durationLimit,
   pageExitObservable,
-  sessionExpireObservable
+  sessionExpireObservable,
+  flushRequestObservable
 }) {
+  var forcedFlushReason
+  var prepareUrgentFlushObservable = new Observable()
   var pageExitSubscription = pageExitObservable.subscribe(function (event) {
-    // An asynchronous encoder can still own raw journals from an earlier
-    // flush after the controller's current counters reached zero. Give the
-    // batch one last page-exit notification so it can promote those journals.
-    return flush(event.reason, true)
+    var previousFlushReason = forcedFlushReason
+    forcedFlushReason = event.reason
+    try {
+      // Keep the complete event, including the canceled-unload callback.
+      prepareUrgentFlushObservable.notify(event)
+    } finally {
+      try {
+        // Even an empty current batch may own unfinished async raw journals.
+        flush(event.reason, true)
+      } finally {
+        forcedFlushReason = previousFlushReason
+      }
+    }
   })
   var sessionExpireSubscription = sessionExpireObservable.subscribe(
     function () {
       return flush('session_expire')
     }
   )
+  var flushRequestSubscription =
+    flushRequestObservable && flushRequestObservable.subscribe(flush)
   var flushObservable = new Observable(function () {
     return function () {
       pageExitSubscription.unsubscribe()
       sessionExpireSubscription.unsubscribe()
+      if (flushRequestSubscription) {
+        flushRequestSubscription.unsubscribe()
+      }
     }
   })
 
@@ -49,7 +66,8 @@ export function createFlushController({
     cancelDurationLimitTimeout()
 
     flushObservable.notify({
-      reason: flushReason,
+      // Preparation can enqueue data and synchronously hit any flush limit.
+      reason: forcedFlushReason || flushReason,
       messagesCount: messagesCount,
       bytesCount: bytesCount
     })
@@ -71,6 +89,7 @@ export function createFlushController({
 
   return {
     flushObservable: flushObservable,
+    prepareUrgentFlushObservable: prepareUrgentFlushObservable,
     getMessagesCount: function () {
       return currentMessagesCount
     },

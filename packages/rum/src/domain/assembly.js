@@ -10,9 +10,12 @@ import {
   currentDrift,
   createEventRateLimiter,
   limitModification,
+  getSyntheticsTestId,
+  getSyntheticsResultId,
   display,
   assign,
-  round
+  round,
+  WeakSet
 } from '@cloudcare/browser-core'
 var SessionType = {
   SYNTHETICS: 'synthetics',
@@ -93,6 +96,9 @@ export function startRumAssembly(
     reportError
   )
   var pendingRawEvents = createBoundedBuffer()
+  // Context objects belong to the existing View history. Weak references do
+  // not retain ended Views or require a second history of every collected ID.
+  var collectedViews = new WeakSet()
   var resolvedDeviceInfo
   getDeviceInfoImp(function (deviceInfo) {
     resolvedDeviceInfo = deviceInfo
@@ -120,6 +126,7 @@ export function startRumAssembly(
         var actionId = actionContexts.findActionId(startTime)
         var actionIds = actionContexts.findAllActionId(startTime)
         var commonContext = savedCommonContext || getCommonContext()
+        var synthetics = getSyntheticsContext()
         var rumContext = {
           _gc: {
             sdkName: configuration.sdkName,
@@ -161,7 +168,7 @@ export function startRumAssembly(
           session: {
             // must be computed on each event because synthetics instrumentation can be done after sdk execution
             // cf https://github.com/puppeteer/puppeteer/issues/3667
-            type: getSessionType(),
+            type: getSessionType(synthetics),
             id: session.id,
             is_forced_session: session.isSessionForced
           },
@@ -182,14 +189,29 @@ export function startRumAssembly(
               : undefined,
           display: displayContext.get()
         }
+        if (synthetics) {
+          rumContext.synthetics = synthetics
+        }
         var rumEvent = extend2Lev(rumContext, viewContext, rawRumEvent)
         var serverRumEvent = withSnakeCaseKeys(rumEvent)
         var context = extend2Lev(
           {},
           commonContext.context,
           viewContext.context,
-          customerContext
+          customerContext,
+          rawRumEvent.context
         )
+        if (configuration.visitorId && configuration.visitorId.enabled) {
+          var visitorId =
+            (rawRumEvent.type === RumEventType.RESOURCE &&
+              rawRumEvent.context &&
+              rawRumEvent.context.visitor_id) ||
+            commonContext.visitorId ||
+            (savedCommonContext && getCommonContext().visitorId)
+          if (visitorId) {
+            context.visitor_id = visitorId
+          }
+        }
         if (!isEmptyObject(context)) {
           serverRumEvent.context = context
         }
@@ -236,6 +258,23 @@ export function startRumAssembly(
             LifeCycleEventType.RUM_EVENT_COLLECTED,
             serverRumEvent
           )
+          if (serverRumEvent.type === RumEventType.VIEW) {
+            if (!collectedViews.has(viewContext)) {
+              collectedViews.add(viewContext)
+              lifeCycle.notify(
+                LifeCycleEventType.RUM_VIEW_FIRST_COLLECTED,
+                serverRumEvent
+              )
+            } else if (data.isForcedSessionUpdate) {
+              // A sampled View may already have been sent before the user was
+              // identified. Deliver this activation update without flushing
+              // unrelated events or waiting for the regular batch deadline.
+              lifeCycle.notify(
+                LifeCycleEventType.RUM_VIEW_FORCED_COLLECTED,
+                serverRumEvent
+              )
+            }
+          }
         }
       }
     }
@@ -272,8 +311,25 @@ function needToAssembleWithAction(event) {
   )
 }
 
-function getSessionType() {
-  return window._DATAFLUX_SYNTHETICS_BROWSER === undefined
+function getSyntheticsContext() {
+  // Read on every event: browser tests can inject or replace IDs after init.
+  var testId = getSyntheticsTestId()
+  var resultId = getSyntheticsResultId()
+  if (!testId && !resultId) {
+    return undefined
+  }
+  var context = {}
+  if (testId) {
+    context.test_id = testId
+  }
+  if (resultId) {
+    context.result_id = resultId
+  }
+  return context
+}
+
+function getSessionType(synthetics) {
+  return !synthetics && window._DATAFLUX_SYNTHETICS_BROWSER === undefined
     ? SessionType.USER
     : SessionType.SYNTHETICS
 }

@@ -6,6 +6,7 @@ import { startCacheUsrCache } from '../domain/usr'
 import {
   LifeCycle,
   LifeCycleEventType,
+  assign,
   createPageExitObservable,
   canUseEventBridge,
   startTelemetry,
@@ -16,7 +17,7 @@ import { createDOMMutationObservable } from '../domain/domMutationObservable.js'
 import { createLocationChangeObservable } from '../domain/locationChangeObservable'
 import { startLongTaskCollection } from '../domain/rumEventsCollection/longTask/longTaskCollection'
 import { startLongAnimationFrameCollection } from '../domain/rumEventsCollection/longTask/longAnimationFrameCollection'
-import { RumPerformanceEntryType } from '../domain/performanceObservable'
+import { RumPerformanceEntryType, supportPerformanceTimingEvent } from '../domain/performanceObservable'
 import { startActionCollection } from '../domain/rumEventsCollection/actions/actionCollection'
 import { startRumBatch } from '../transport/startRumBatch'
 import { startRumEventBridge } from '../transport/startRumEventBridge'
@@ -41,6 +42,7 @@ export function startRum(
   createEncoder,
   resourceTrackerManager
 ) {
+  var excludeDocumentQuery = initialViewOptions?.excludeHashRouteOuterQuery && location.hash.indexOf('#/') === 0
   var cleanupTasks = []
   var lifeCycle = new LifeCycle()
   var telemetry = startRumTelemetry(configuration)
@@ -49,12 +51,6 @@ export function startRum(
     lifeCycle.notify(LifeCycleEventType.RAW_ERROR_COLLECTED, { error: error })
   }
   var pageExitObservable = createPageExitObservable()
-  var pageExitSubscription = pageExitObservable.subscribe(function (event) {
-    lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, event)
-  })
-  cleanupTasks.push(function () {
-    pageExitSubscription.unsubscribe()
-  })
   var session = !canUseEventBridge()
     ? startRumSessionManager(configuration, lifeCycle)
     : startRumSessionManagerStub()
@@ -73,6 +69,13 @@ export function startRum(
     })
   } else {
     startRumEventBridge(lifeCycle)
+    // Bridge events are delivered directly, without an HTTP flush controller.
+    var pageExitSubscription = pageExitObservable.subscribe(function (event) {
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, event)
+    })
+    cleanupTasks.push(function () {
+      pageExitSubscription.unsubscribe()
+    })
   }
 
   var userSession = startCacheUsrCache(configuration)
@@ -142,7 +145,8 @@ export function startRum(
     pageStateHistory,
     undefined,
     undefined,
-    resourceTrackerManager
+    resourceTrackerManager,
+    excludeDocumentQuery
   )
   var addResource = _startResourceCollection.addResource
   cleanupTasks.push(_startResourceCollection.stop)
@@ -153,20 +157,11 @@ export function startRum(
     )
     cleanupTasks.unshift(webSocketCollection.stop)
   }
-  if (
-    PerformanceObserver.supportedEntryTypes &&
-    PerformanceObserver.supportedEntryTypes.includes(
-      RumPerformanceEntryType.LONG_ANIMATION_FRAME
-    )
-  ) {
-    var longAnimationFrameCollection = startLongAnimationFrameCollection(
-      lifeCycle,
-      configuration
-    )
-    cleanupTasks.push(longAnimationFrameCollection.stop)
-  } else {
-    startLongTaskCollection(lifeCycle, configuration)
-  }
+  var startTaskCollection = configuration.enableLongAnimationFrame &&
+    supportPerformanceTimingEvent(RumPerformanceEntryType.LONG_ANIMATION_FRAME)
+    ? startLongAnimationFrameCollection
+    : startLongTaskCollection
+  cleanupTasks.push(startTaskCollection(lifeCycle, configuration).stop)
 
   var _startErrorCollection = startErrorCollection(
     lifeCycle,
@@ -175,7 +170,7 @@ export function startRum(
     pageStateHistory
   )
   var addError = _startErrorCollection.addError
-  startRequestCollection(lifeCycle, configuration, session)
+  cleanupTasks.push(startRequestCollection(lifeCycle, configuration, session).stop)
 
   var internalContext = startInternalContext(
     configuration.applicationId,
@@ -196,10 +191,10 @@ export function startRum(
     getViewContext,
     setViewName,
     lifeCycle: lifeCycle,
-    viewContexts: viewContexts,
+    viewContexts: assign({}, viewContexts, { $rGetDocumentUrl: urlContexts.$rGetDocumentUrl }),
     session: session,
     setForcedSession: function () {
-      session.setForcedSession()
+      session.setForcedSession({ refreshView: true })
     },
     stopSession: function () {
       session.expire()

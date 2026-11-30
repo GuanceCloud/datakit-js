@@ -87,4 +87,26 @@ describe('sanitize', () => {
     })
     expect(display.warn).toHaveBeenCalled()
   })
+  it('restores host JSON descriptors after early returns and throwing getters', () => {
+    const prototypes = [Object.prototype, Array.prototype]
+    const original = prototypes.map(proto => Object.getOwnPropertyDescriptor(proto, 'toJSON'))
+    const descriptor = { value: () => 'host', configurable: true, enumerable: false, writable: false }
+    try {
+      prototypes.forEach(proto => Object.defineProperty(proto, 'toJSON', descriptor))
+      sanitize('oversized', 1)
+      const afterLimit = prototypes.map(proto => Object.getOwnPropertyDescriptor(proto, 'toJSON'))
+      const input = { get field() { throw new Error('getter failed') } }
+      expect(() => sanitize(input)).toThrowError('getter failed')
+      prototypes.forEach((proto, i) => {
+        expect(afterLimit[i]).toEqual(descriptor)
+        expect(Object.getOwnPropertyDescriptor(proto, 'toJSON')).toEqual(descriptor)
+      })
+    } finally {
+      prototypes.forEach((proto, i) => {
+        if (original[i]) Object.defineProperty(proto, 'toJSON', original[i])
+        else delete proto.toJSON
+      })
+    }
+  })
+
 })

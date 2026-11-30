@@ -8,6 +8,14 @@ import {
 import { display } from './display'
 
 describe('monitor', () => {
+  it('does not rethrow when the debug console itself fails', () => {
+    setDebugMode(true)
+    spyOn(display, 'error').and.throwError('host console failed')
+    const collected = jasmine.createSpy('collected')
+    startMonitorErrorCollection(collected)
+    expect(() => monitor(() => { throw new Error('sdk failure') })()).not.toThrow()
+    expect(collected).toHaveBeenCalled()
+  })
   afterEach(() => {
     resetMonitor()
   })

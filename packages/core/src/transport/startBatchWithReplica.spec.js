@@ -2,14 +2,24 @@ import { Observable } from '../helper/observable'
 import { startBatchWithReplica } from './startBatchWithReplica'
 
 describe('startBatchWithReplica', () => {
+  it('should reuse a supplied transport so related batches share retry limits', () => {
+    const request = { send: jasmine.createSpy('send'), sendOnExit: jasmine.createSpy('sendOnExit') }
+    const factory = jasmine.createSpy('factory').and.returnValue({
+      flushController: { flushObservable: new Observable() }
+    })
+    startBatchWithReplica({}, { request }, () => {}, new Observable(), new Observable(), factory)
+    expect(factory.calls.first().args[0].request).toBe(request)
+  })
+
   it('should create a batch with transport and flush configuration, then proxy calls to it', () => {
     const flushObservable = new Observable()
+    const prepareUrgentFlushObservable = new Observable()
     const add = jasmine.createSpy('add')
     const upsert = jasmine.createSpy('upsert')
     const stop = jasmine.createSpy('stop')
     const encoderFallback = jasmine.createSpy('encoderFallback')
     const batchFactory = jasmine.createSpy('batchFactory').and.returnValue({
-      flushController: { flushObservable },
+      flushController: { flushObservable, prepareUrgentFlushObservable },
       add,
       upsert,
       stop
@@ -51,6 +61,7 @@ describe('startBatchWithReplica', () => {
       })
     )
     expect(batch.flushObservable).toBe(flushObservable)
+    expect(batch.prepareUrgentFlushObservable).toBe(prepareUrgentFlushObservable)
 
     batch.add('message')
     batch.upsert('message', 'key')

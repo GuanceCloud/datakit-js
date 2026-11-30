@@ -2,13 +2,12 @@ import {
   RequestType,
   initFetchObservable,
   initXhrObservable,
+  isRequest,
   LifeCycleEventType,
-  tryToClone,
-  readBytesFromStream,
-  elapsed,
-  timeStampNow
+  relativeNow
 } from '@cloudcare/browser-core'
 import { isAllowedRequestUrl } from './rumEventsCollection/resource/resourceUtils'
+import { getResourceTrackerIdFromHeaders } from './rumEventsCollection/resource/resourceTrackerManager'
 import { startTracer } from './tracing/tracer'
 
 var nextRequestIndex = 1
@@ -19,8 +18,14 @@ export function startRequestCollection(
   sessionManager
 ) {
   var tracer = startTracer(configuration, sessionManager)
-  trackXhr(lifeCycle, configuration, tracer)
-  trackFetch(lifeCycle, configuration, tracer)
+  var xhr = trackXhr(lifeCycle, configuration, tracer)
+  var fetch = trackFetch(lifeCycle, configuration, tracer)
+  return {
+    stop: function () {
+      xhr.stop()
+      fetch.stop()
+    }
+  }
 }
 
 export function trackXhr(lifeCycle, configuration, tracer) {
@@ -51,6 +56,7 @@ export function trackXhr(lifeCycle, configuration, tracer) {
           status: context.status,
           traceId: context.traceId,
           traceSampled: context.traceSampled,
+          visitorId: context.visitorId,
           type: RequestType.XHR,
           url: context.url,
           xhr: context.xhr,
@@ -79,39 +85,43 @@ export function trackFetch(lifeCycle, configuration, tracer) {
     switch (context.state) {
       case 'start':
         tracer.traceFetch(context)
+        context.requestHeaderContexts = context.init?.headers ||
+          (isRequest(context.input) ? context.input.headers : undefined)
+        // Fetch snapshots its headers at dispatch. Applications can reuse or
+        // mutate their Headers while the network timing is still pending.
+        context.resourceTrackerId = getResourceTrackerIdFromHeaders(context.requestHeaderContexts)
         context.requestIndex = getNextRequestIndex()
 
         lifeCycle.notify(LifeCycleEventType.REQUEST_STARTED, {
           requestIndex: context.requestIndex,
+          type: RequestType.FETCH,
+          startClocks: context.startClocks,
           url: context.url
         })
         break
       case 'resolve':
-        waitForResponseToComplete(context, function (duration) {
-          tracer.clearTracingIfNeeded(context)
-          lifeCycle.notify(LifeCycleEventType.REQUEST_COMPLETED, {
-            duration: duration,
-            method: context.method,
-            requestIndex: context.requestIndex,
-            responseType: context.responseType,
-            spanId: context.spanId,
-            startClocks: context.startClocks,
-            status: context.status,
-            traceId: context.traceId,
-            traceSampled: context.traceSampled,
-            requestHeaderContexts:
-              context.init?.headers ||
-              (context.input instanceof Request
-                ? context.input.headers
-                : undefined),
-            type: RequestType.FETCH,
-            url: context.url,
-            response: context.response,
-            init: context.init,
-            input: context.input,
-            isAborted: context.isAborted,
-            handlingStack: context.handlingStack
-          })
+        tracer.clearTracingIfNeeded(context)
+        lifeCycle.notify(LifeCycleEventType.REQUEST_COMPLETED, {
+          duration: relativeNow() - context.startClocks.relative,
+          method: context.method,
+          requestIndex: context.requestIndex,
+          responseType: context.responseType,
+          spanId: context.spanId,
+          startClocks: context.startClocks,
+          status: context.status,
+          traceId: context.traceId,
+          traceSampled: context.traceSampled,
+          visitorId: context.visitorId,
+          requestHeaderContexts: context.requestHeaderContexts,
+          resourceTrackerId: context.resourceTrackerId,
+          type: RequestType.FETCH,
+          url: context.url,
+          response: context.response,
+          init: context.init,
+          input: context.input,
+          isAborted: context.isAborted,
+          error: context.error,
+          handlingStack: context.handlingStack
         })
         break
     }
@@ -127,23 +137,4 @@ function getNextRequestIndex() {
   var result = nextRequestIndex
   nextRequestIndex += 1
   return result
-}
-
-function waitForResponseToComplete(context, callback) {
-  var clonedResponse = context.response && tryToClone(context.response)
-  if (!clonedResponse || !clonedResponse.body) {
-    // do not try to wait for the response if the clone failed, fetch error or null body
-    callback(elapsed(context.startClocks.timeStamp, timeStampNow()))
-  } else {
-    readBytesFromStream(
-      clonedResponse.body,
-      function () {
-        callback(elapsed(context.startClocks.timeStamp, timeStampNow()))
-      },
-      {
-        bytesLimit: Number.POSITIVE_INFINITY,
-        collectStreamBody: false
-      }
-    )
-  }
 }

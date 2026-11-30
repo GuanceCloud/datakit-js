@@ -111,6 +111,95 @@ Web application integration can be done in three ways: NPM integration, asynchro
     </script>
     ```
 
+## Visitor ID request header
+
+The SDK can inject a stable anonymous Visitor ID into matching XHR and Fetch
+requests and expose the same value as RUM `context.visitor_id`:
+
+```js
+datafluxRum.init({
+  // ...
+  visitorId: {
+    enabled: true,
+    header: 'x-rum-visitor-id',
+    match: [
+      'https://api.example.com/',
+      /^https:\/\/gateway\.example\.com\//,
+      function (url) {
+        return url.indexOf('/security/') !== -1
+      }
+    ],
+    ttlHours: 24
+  }
+})
+```
+
+`header` must be a lowercase writable request header and cannot overlap an
+authentication, CSRF, signature, tracing header, or the SDK resource correlation
+header `x-rum-resource-id`. `match` supports URL-prefix
+strings, `RegExp`, and `(url) => boolean` functions. String prefixes only match
+within their declared origin, so similarly prefixed hostnames are not matched.
+Requests outside `match` retain their existing headers, including headers supplied
+by `injectTraceHeader`. The SDK reserves `context.visitor_id` across global, view,
+and event contexts; a matching Resource event keeps the ID sent with its request,
+even if the ID is reset while the request is in flight. `beforeSend` can still
+modify or remove context fields.
+The default TTL is 24 hours. When local storage is unavailable, the SDK falls
+back to session storage and then current-page memory without generating a new
+value for every request. When multiple valid storage records exist, the newest
+record is used so a refresh cannot restore the value from before a rotation. Call
+`datafluxRum.resetVisitorId()` only after a confirmed logout or account switch.
+Do not call it from repeatable 401 or unauthenticated-request branches, which
+would continually rotate the bucket and bypass the limit.
+
+In an allowed WebView, the SDK prefers the synchronous return value of
+`window.FTWebViewJavascriptBridge.getVisitorid()` for request headers and RUM
+context. Use a native SDK version that exposes this optional method; older versions may
+not support it. Return the current App ID as 1–256 non-whitespace printable ASCII
+characters. The value is used unchanged and is never stored in Web storage.
+Native IDs ignore the Web TTL, and `resetVisitorId()` is a no-op while the bridge
+returns a valid ID: the App owns rotation. Each read picks up App-side changes;
+in-flight Resource events retain their request-time ID. Missing, invalid or
+throwing getters, or disallowed hosts, fall back to the Web behavior above.
+A bridge that becomes ready later is used on subsequent reads. Async native
+bridges must expose a synchronously readable JS cache, not a Promise.
+
+Cross-origin requests require the configured header in the API's CORS policy.
+The ID is only a rate-limit bucket and observability correlation key, not an
+authentication credential, tenant identity, or audit identity. Because clients
+can forge the ID, keep any rate-limit mitigation period short to limit the
+impact of one visitor reusing another visitor's ID.
+
+## Initialization results
+
+Pass `onInitSuccess` and `onInitError` to `init()` to observe initialization,
+including when `remoteConfiguration: true`:
+
+```js
+datafluxRum.init({
+  applicationId: '<APPLICATION_ID>',
+  datakitOrigin: 'https://datakit.example.com',
+  remoteConfiguration: true,
+  onInitSuccess(result) {
+    console.log('RUM is ready', result.remoteConfiguration)
+  },
+  onInitError(error) {
+    console.error(error.code, error.message)
+  }
+})
+```
+
+Success waits for remote configuration, validation, session storage, and any
+required compression Worker handshake. Remote fetch failures fall back to local
+configuration and report `remoteConfiguration: 'fallback'`, with details in
+`remoteConfigurationError`; other states are `'disabled'` and `'applied'`.
+Callbacks can be synchronous. Manual view tracking can call `startView()` inside
+the success callback. `init()` returns `undefined`; `onReady()` only means the SDK
+APIs loaded. Success does not confirm intake delivery or Replay recording.
+
+See [callback timing, error codes, and retry behavior](../../docs/rum/app-access.md#initialization-result).
+TypeScript exports include `RumInitResult`, `RumInitError`, and `RumRemoteConfigurationError`.
+
 ## Configuration {#config}
 
 ### Initialization Parameters
@@ -118,6 +207,9 @@ Web application integration can be done in three ways: NPM integration, asynchro
 | Parameter                              | Type                             | Required | Default Value | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | -------------------------------------- | -------------------------------- | -------- | ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `applicationId`                        | String                           | Yes      |               | The application ID created in Guance.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `remoteConfiguration` | Boolean | No | `false` | Fetch remote configuration before initialization. The request times out after 10 seconds and falls back to local settings on failure. |
+| `onInitSuccess` | `(result: RumInitResult) => void` | No | | Called when initialization succeeds; may run synchronously. Manual view tracking does not wait for the first view. See [initialization results](#initialization-results). |
+| `onInitError` | `(error: RumInitError) => void` | No | | Called on initialization failure or rejection of this call. Remote fallback followed by successful initialization uses `onInitSuccess`. |
 | `datakitOrigin`                        | String                           | Yes      |               | DataKit data reporting Origin. Format: `protocol (including: //), domain name (or IP address) [and port number]`. Example: [https://www.datakit.com](https://www.datakit.com); [http://100.20.34.3:8088](http://100.20.34.3:8088).                                                                                                                                                                                                                                                            |
 | `clientToken`                          | String                           | Yes      |               | The data reporting token for openway access, obtained from the Guance console (required for public openway integration).                                                                                                                                                                                                                                                                                                                                                                      |
 | `site`                                 | String                           | Yes      |               | The data reporting address for public openway access, obtained from the Guance console (required for public openway integration).                                                                                                                                                                                                                                                                                                                                                             |
@@ -133,6 +225,7 @@ Web application integration can be done in three ways: NPM integration, asynchro
 | `traceId128Bit`                        | Boolean                          | No       | `false`       | Whether to generate `traceID` using 128-bit format, corresponding to `traceType`, currently supports `zipkin`, `jaeger`.                                                                                                                                                                                                                                                                                                                                                                      |
 | `allowedTracingOrigins`                | Array                            | No       | `[]`          | List of origins or regex patterns allowed to inject tracing headers. Can be request origin or regex, origin format: `protocol (including: //), domain name (or IP address) [and port number]`. Example: <br>`["https://api.example.com", /https:\\/\\/._\\.my-api-domain\\.com/]`.                                                                                                                                                                                                            |
 | `allowedTracingUrls`                   | Array                            | No       | `[]`          | URL matching list for requests associated with APM. Can be request URLs, regex, or match function, example: `["https://api.example.com/xxx", /https:\/\/.*\.my-api-domain\.com\/xxx/, function(url) {if (url === 'xxx') { return false} else { return true }}]`. This parameter extends `allowedTracingOrigins`, configuring either one is sufficient.                                                                                                                                        |
+| `visitorId`                            | Object                           | No       | `{ enabled: false }` | Inject a stable anonymous Visitor ID into matching XHR and Fetch requests and expose the same value as RUM `context.visitor_id`. When enabled, `header` and a non-empty String/RegExp/Function `match` list are required; `ttlHours` defaults to 24.                                                                                                                                                                                                                                          |
 | `trackUserInteractions`                | Boolean                          | No       | `false`       | Whether to enable user interaction tracking.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `actionNameAttribute`                  | String                           | No       |               | Version requirement:`>3.1.2`. Add custom attributes to elements to specify action names. For more details, refer to [Tracking User Actions](../../docs/rum/tracking-user-actions.md)                                                                                                                                                                                                                                                                                                          |
 | `beforeSend`                           | Function(event, context):Boolean | No       |               | Version requirement:`>3.1.2`. Intercept and modify data, refer to [Data Interception](../../docs/rum/before-send.md)                                                                                                                                                                                                                                                                                                                                                                          |

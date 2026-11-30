@@ -6,7 +6,7 @@ describe('urlContexts', () => {
 
   beforeEach(() => {
     originalReferrerDescriptor = Object.getOwnPropertyDescriptor(
-      Document.prototype,
+      document,
       'referrer'
     )
     Object.defineProperty(document, 'referrer', {
@@ -18,10 +18,12 @@ describe('urlContexts', () => {
   afterEach(() => {
     if (originalReferrerDescriptor) {
       Object.defineProperty(
-        Document.prototype,
+        document,
         'referrer',
         originalReferrerDescriptor
       )
+    } else {
+      delete document.referrer
     }
   })
 
@@ -123,6 +125,54 @@ describe('urlContexts', () => {
       urlQuery: { language: 'zh-CN', id: '9', title: '津市图书馆' },
       pathname: '/'
     })
+  })
+
+  it('cleans the initial document referrer only for Angular-managed views', () => {
+    const source = 'https://example.com/landing?campaign=qa'
+    Object.defineProperty(document, 'referrer', { configurable: true, value: source })
+    for (const managed of [true, false]) {
+      for (const route of ['/app?tab=path', '/app?outer=qa#/users?tab=hash']) {
+        const lifeCycle = new LifeCycle()
+        const location = new URL(route, 'https://example.com')
+        const urls = startUrlContexts(lifeCycle, { subscribe: () => ({ unsubscribe() {} }) }, location)
+        lifeCycle.notify(LifeCycleEventType.BEFORE_VIEW_CREATED, {
+          startClocks: { relative: 0 }, excludeHashRouteOuterQuery: managed
+        })
+        expect(urls.findUrl(0).referrer).toBe(managed ? 'https://example.com/landing' : source)
+        expect(urls.$rGetDocumentUrl()).toBe(urls.findUrl(0).url)
+        urls.stop()
+      }
+    }
+  })
+
+  it('excludes outer hash-route parameters from the view, location updates and the next referrer', () => {
+    const lifeCycle = new LifeCycle()
+    const location = new URL('https://example.com/app?code=outside#/orders?tab=inbox')
+    let onLocationChange
+    const urls = startUrlContexts(lifeCycle, {
+      subscribe(callback) {
+        onLocationChange = callback
+        return { unsubscribe() {} }
+      }
+    }, location)
+    const startView = relative => lifeCycle.notify(LifeCycleEventType.BEFORE_VIEW_CREATED, {
+      startClocks: { relative }, excludeHashRouteOuterQuery: true
+    })
+    startView(0)
+    expect(urls.findUrl(0).url).toBe('https://example.com/app#/orders?tab=inbox')
+    expect(urls.findUrl(0).urlQuery).toEqual({ tab: 'inbox' })
+    expect(location.search).toBe('?code=outside')
+
+    onLocationChange({ newLocation: new URL('https://example.com/app?code=other#/orders?tab=sent') })
+    expect(urls.findUrl().url).toBe('https://example.com/app#/orders?tab=sent')
+    expect(urls.findUrl().urlQuery).toEqual({ tab: 'sent' })
+
+    location.href = 'https://example.com/app/users?tab=active#details'
+    startView(10000)
+    expect(urls.findUrl(10000).referrer).toBe('https://example.com/app#/orders?tab=inbox')
+    expect(urls.findUrl(10000).url).toBe(location.href)
+    expect(urls.findUrl(10000).urlQuery).toEqual({ tab: 'active' })
+    urls.stop()
   })
 
   it('should parse query parameters from an explicit hash route view URL', () => {

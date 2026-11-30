@@ -3,6 +3,6 @@ const { runMain } = require('../../../scripts/utils')
 
 runMain(() =>
   runOss({
-    filename: 'dataflux-rum'
+    filenames: ['dataflux-rum', 'dataflux-rum-dom']
   })
 )

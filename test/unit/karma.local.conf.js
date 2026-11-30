@@ -5,7 +5,7 @@ module.exports = function (config) {
   config.set({
     ...karmaBaseConf,
     reporters: ['coverage-istanbul', ...karmaBaseConf.reporters],
-    browsers: ['ChromeHeadlessNoSandbox'],
+    browsers: [process.env.KARMA_BROWSER === 'firefox' ? 'FirefoxHeadless' : 'ChromeHeadlessNoSandbox'],
     coverageIstanbulReporter: {
       reports: ['html', 'text-summary', 'json'],
       dir: path.join(__dirname, '../../coverage')
@@ -13,7 +13,7 @@ module.exports = function (config) {
     customLaunchers: {
       ChromeHeadlessNoSandbox: {
         base: 'ChromeHeadless',
-        flags: ['--no-sandbox']
+        flags: ['--no-sandbox', '--js-flags=--expose-gc']
       }
     },
     webpack: {

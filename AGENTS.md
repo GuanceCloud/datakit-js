@@ -143,7 +143,15 @@ After non-trivial changes, prefer this sequence:
 1. Run the most targeted package build first.
 2. Run `npm run test:unit` if the change may affect shared runtime behavior.
 3. If the change affects RUM or Logs bundle behavior, also run `npm run build:bundle` or the relevant package build.
-4. If the change affects browser behavior, validate through `npm run dev` with the demo app when practical.
+4. If the change affects browser behavior, validation through `npm run dev` with the demo app and CN3 is mandatory.
+
+### Demo And CN3 Acceptance
+
+- Every browser-facing feature or fix MUST be exercised through the local demo in a real browser after automated tests pass.
+- Cover every affected configuration, privacy level, compatibility mode, and other behavior branch introduced or changed by the work; do not treat a single happy-path click as complete acceptance.
+- Confirm the browser upload request receives an intake HTTP 2xx response, then query CN3 and verify the corresponding event and fields are actually persisted. Browser-side queueing or `sendBeacon() === true` alone is not proof of delivery.
+- Record enough non-secret evidence to reproduce the check, such as the demo case, event timestamp, service or application, and the CN3 query result. Never commit or expose tokens, cookies, or other credentials.
+- If CN3 read-back cannot be completed, report browser-side evidence as partial and do not describe the feature as fully validated.
 
 ## Working Tree Safety
 

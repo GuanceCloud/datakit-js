@@ -91,33 +91,30 @@
     </div>
   </body>
   <script type="module">
-    // import styles from './range.css'
-    import styles from './range.css' assert { type: 'css' }
+    const rangeStyles = 'adoptedStyleSheets' in ShadowRoot.prototype
+      ? fetch('./range.css')
+          .then((response) => {
+            if (!response.ok) throw new Error('Failed to load range.css')
+            return response.text()
+          })
+          .then((css) => new CSSStyleSheet().replace(css))
+          .catch(() => null)
+      : null
+
     class uiRange extends HTMLElement {
       constructor() {
         super()
-
-        // Shadow DOM元素
-        let shadow = this.attachShadow({
-          mode: 'open'
+        const shadow = this.attachShadow({ mode: 'open' })
+        Promise.resolve(rangeStyles).then((sheet) => {
+          if (sheet) {
+            shadow.adoptedStyleSheets = [sheet]
+          } else {
+            const link = document.createElement('link')
+            link.rel = 'stylesheet'
+            link.href = './range.css'
+            shadow.appendChild(link)
+          }
         })
-
-        if (shadow.adoptedStyleSheets) {
-          shadow.adoptedStyleSheets = [styles]
-        } else {
-          fetch('./range.css')
-            .then((response) => response.text())
-            .then((data) => {
-              let node = document.createElement('style')
-              node.innerHTML = data
-              shadow.appendChild(node)
-            })
-
-          // @import 语法使用示意
-          // let node = document.createElement('style');
-          // node.innerHTML = `@import './range.css';`;
-          // shadow.appendChild(node);
-        }
       }
       static get observedAttributes() {
         return ['max', 'min', 'step', 'value']
@@ -155,7 +152,7 @@
       }
 
       connectedCallback() {
-        this.create()
+        if (!this.range0) this.create()
       }
       attributeChangedCallback(name, oldValue, newValue) {
         // 略，非重点
@@ -184,36 +181,20 @@
           }
 
           // 事件处理
-          range.addEventListener('input', (event) => {
-            this.dispatchEvent(new CustomEvent('input'))
+          range.addEventListener('input', () => {
+            if (this.multiple && this.range1) {
+              this.value = [this.range0.valueAsNumber, this.range1.valueAsNumber]
+                .sort((a, b) => a - b)
+                .join(',')
+            } else {
+              this.value = this.range0.value
+            }
           })
 
           // 放在Shadow DOM中
           this.shadowRoot.append(range)
           // 暴露给自定义元素
           this['range' + index] = range
-        })
-
-        // 事件
-        this.events()
-      }
-
-      events() {
-        this.addEventListener('input', (_) => {
-          // value值变化
-          let value0 = this.range0.value
-          this.value = value0
-          if (this.multiple) {
-            let value1 = this.range1.value
-            this.value = [value0, value1]
-              .map((val) => {
-                return Number(val)
-              })
-              .sort(function (a, b) {
-                return a - b
-              })
-              .join()
-          }
         })
       }
 
@@ -239,12 +220,11 @@
     if (!customElements.get('ui-range')) {
       customElements.define('ui-range', uiRange)
     }
-  </script>
-  <script>
+
     // 业务代码
     document.querySelectorAll('ui-range').forEach((input) => {
       input.addEventListener('input', function () {
-        this.nextElementSibling.innerHTML = this.value
+        this.nextElementSibling.value = this.value
       })
     })
   </script>

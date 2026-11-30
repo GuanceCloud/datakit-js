@@ -4,6 +4,56 @@
 
 Guance RUM SDK (Real User Monitoring) provides a powerful set of tools for monitoring and analyzing the behavior and performance of real users in web applications. This quick start guide will help you integrate the RUM SDK into your web application quickly, distinguishing between DK method integration and public DataWay integration, and detailing how to add custom data TAGs.
 
+## Initialization result
+
+RUM and RUM Slim accept `onInitSuccess(result)` and `onInitError(error)` in the
+`init()` configuration. Each call receives one outcome. Repeated calls report
+`already_initialized` to that call's error callback without replacing pending callbacks.
+
+```js
+datafluxRum.init({
+  applicationId: 'Your Application ID',
+  site: '<PUBLIC_DATAWAY_URL>',
+  clientToken: '<CLIENT_TOKEN>',
+  remoteConfiguration: true,
+  onInitSuccess(result) {
+    console.log('RUM initialized', result.remoteConfiguration)
+    if (result.remoteConfiguration === 'fallback') {
+      console.log(result.remoteConfigurationError.code)
+    }
+  },
+  onInitError(error) {
+    console.error(error.code, error.message)
+  }
+})
+```
+
+Success means configuration validation, session storage checks, and any required
+compression Worker handshake have completed. Automatic view tracking also waits for
+RUM startup. Manual view tracking does not wait for the first `startView()`; you can
+call it inside `onInitSuccess`. Success does not confirm event delivery or persistence,
+or guarantee that later runtime operations will succeed.
+
+With remote configuration enabled, callbacks wait for the request to settle. The
+request times out after 10 seconds. HTTP/network errors, cancellation, invalid JSON,
+or invalid response content fall back to local configuration. Successful initialization
+then reports `remoteConfiguration: 'fallback'` and a `remoteConfigurationError` with
+`code`, `message`, and an HTTP `status` when applicable. Other success values are
+`'disabled'` and `'applied'`; `'applied'` includes an empty remote configuration object.
+
+Fatal error codes are `invalid_configuration`, `invalid_plugins`, `storage_unavailable`,
+`worker_initialization_failed`, and `initialization_failed`. Repeated initialization,
+Synthetics takeover, and a disabled SDK report `already_initialized`,
+`initialization_ignored`, and `sdk_disabled`, respectively. Exceptions thrown inside
+these callbacks are isolated.
+
+`init()` still returns `undefined`. `await init()`, `onReady()`, and
+`getRemoteConfiguration()` cannot be used to wait for initialization success.
+
+Callbacks may run synchronously, including local initialization and early
+rejection of invalid plugins. See the [integration reference](./rum/app-access.md#initialization-result)
+for timing, error codes, retry behavior, and manual view examples.
+
 ## Prerequisites
 
 - **Install DataKit**: Ensure that DataKit is installed and configured to be publicly accessible (for DK method integration).
@@ -257,6 +307,7 @@ After initializing the SDK, call the `startSessionReplayRecording()` method to e
 
 ## Important Notes
 
+- For DOM replay, select `dataflux-rum-dom.js` from the same CDN directory or self-host `packages/rum/bundle/dataflux-rum-dom.js` from the build. It uses the same initialization API and collects RUM events and DOM recordings. Use the full `dataflux-rum.js` on pages that need Canvas 2D or WebGL recording. Load one bundle per page.
 - Session replay still does not fully support elements like iframes, videos, and audio.
 - 2D canvas recording requires more than just turning on Session Replay. To make it work, you should explicitly configure:
   - `sessionReplaySampleRate`

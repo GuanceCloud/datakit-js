@@ -83,6 +83,30 @@ For example:
 
 When both attributes exist on an element, `data-guance-action-name` takes precedence.
 
+## Protect Automatic Action Names
+
+Set `enablePrivacyForActionName: true` to apply the DOM privacy level to automatically inferred Action names:
+
+```javascript
+window.DATAFLUX_RUM.init({
+  // ...
+  trackUserInteractions: true,
+  enablePrivacyForActionName: true,
+  defaultPrivacyLevel: 'mask-user-input'
+})
+```
+
+The option defaults to `false` for backward compatibility. When enabled, the SDK resolves the effective privacy level from `defaultPrivacyLevel` and inherited `data-gc-privacy` attributes or `gc-privacy-*` classes.
+
+| Privacy level | Automatic Action name behavior |
+| ------------- | ------------------------------ |
+| `allow` | Uses the existing naming strategies. |
+| `mask` | Reports the fixed name `Masked Element` instead of DOM text or standard naming attributes. Masked descendants are excluded from an otherwise allowed name. |
+| `mask-user-input` | Protects text and standard naming attributes on private form controls; non-form content keeps the existing behavior. |
+| `hidden` | Does not create an automatic Action for clicks inside the hidden subtree. |
+
+Names assigned through `data-guance-action-name` or `actionNameAttribute` are treated as intentional application metadata and remain available for `mask` and `mask-user-input`. A `hidden` subtree still does not generate an automatic Action. This option affects automatically collected Action names only; names passed to `addAction()` remain application-controlled.
+
 ### Naming Actions in Shadow DOM
 
 For clicks inside an open Shadow DOM, the SDK uses the actual clicked element to generate the selector. Action names are extracted only from explicit naming attributes or interactive elements with clear semantics, such as buttons, links, and ARIA-labelled controls. Arbitrary text nodes and aggregated text from table rows or card containers are not used as Action names.

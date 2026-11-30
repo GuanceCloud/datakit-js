@@ -7,7 +7,11 @@ import {
   BridgeCapability,
   PageExitReason,
   monitorError,
-  Observable
+  Observable,
+  addEventListener,
+  clearTimeout,
+  DOM_EVENT,
+  setTimeout
 } from '@cloudcare/browser-core'
 
 import { makeRecorderApiStub } from './recorderApiStub'
@@ -19,6 +23,7 @@ import {
   DeflateEncoderStreamId
 } from '../domain/deflate'
 import { createDeflateWorkerController } from '../domain/deflate/deflateWorker'
+var INITIAL_SNAPSHOT_RETRY_DELAY_MS = 1000
 var RecorderStatus = {
   // The recorder is stopped.
   Stopped: 0,
@@ -59,11 +64,64 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
   var state = {
     $rStatus: RecorderStatus.Stopped
   }
+  var retryOnView = false
+  var initialSnapshotRetryAvailable = true
   var nextRecordingToken = 0
   var unloadRecoveryGeneration = 0
   var replayDeflateWorkerController = createDeflateWorkerController()
   var getReplayWorkerStatus = function () {
     return replayDeflateWorkerController.getStatus()
+  }
+
+  function isRecordingInProgress() {
+    return state.$rStatus >= RecorderStatus.Starting
+  }
+
+  function keepRecordingIntent(options, shouldRetryOnView) {
+    retryOnView = shouldRetryOnView
+    state = {
+      $rStatus: RecorderStatus.IntentToStart,
+      $rOptions: options
+    }
+    notifyRecordingState(false)
+  }
+
+  function keepRecordingIntentAfterFailure(options) {
+    // `force` has already updated the current session before recorder startup.
+    // Reusing it while recovering would force the session again for every
+    // failed View instead of only retrying the recorder.
+    keepRecordingIntent(options && options.force ? undefined : options, true)
+  }
+
+  function cancelInitialSnapshotRetry() {
+    if (state.$rCancelRetry) {
+      state.$rCancelRetry()
+      state.$rCancelRetry = undefined
+    }
+  }
+
+  function scheduleInitialSnapshotRetry(intent) {
+    function retryWhenVisible() {
+      if (state === intent && document.visibilityState !== 'hidden') {
+        initialSnapshotRetryAvailable = false
+        startStrategy(intent.$rOptions)
+      }
+    }
+    var timer = setTimeout(function () {
+      if (document.visibilityState === 'hidden') {
+        // Keep this view's one retry until the user returns to the tab.
+        intent.$rCancelRetry = addEventListener(
+          document,
+          DOM_EVENT.VISIBILITY_CHANGE,
+          retryWhenVisible
+        ).stop
+      } else {
+        retryWhenVisible()
+      }
+    }, INITIAL_SNAPSHOT_RETRY_DELAY_MS)
+    intent.$rCancelRetry = function () {
+      clearTimeout(timer)
+    }
   }
 
   function reconcileStoppedRecordingState() {
@@ -72,16 +130,12 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
       state.$rIsStopped &&
       state.$rIsStopped()
     ) {
-      state = { $rStatus: RecorderStatus.Stopped }
-      notifyRecordingState(false)
+      keepRecordingIntentAfterFailure(state.$rOptions)
     }
   }
 
   var startStrategy = function (options) {
-    state = {
-      $rStatus: RecorderStatus.IntentToStart,
-      $rOptions: options
-    }
+    keepRecordingIntent(options)
   }
   var stopStrategy = function () {
     unloadRecoveryGeneration += 1
@@ -105,26 +159,18 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
       compressionWorker
     ) {
       lifeCycle.subscribe(LifeCycleEventType.SESSION_EXPIRED, function () {
-        if (
-          state.$rStatus === RecorderStatus.Starting ||
-          state.$rStatus === RecorderStatus.Started
-        ) {
+        cancelInitialSnapshotRetry()
+        if (isRecordingInProgress()) {
           var options = state.$rOptions
           stopStrategy()
-          state = {
-            $rStatus: RecorderStatus.IntentToStart,
-            $rOptions: options
-          }
+          keepRecordingIntent(options)
         }
       })
       lifeCycle.subscribe(
         LifeCycleEventType.PAGE_EXITED,
         function (pageExitEvent) {
           if (pageExitEvent.reason === PageExitReason.UNLOADING) {
-            var shouldRecoverCanceledUnload =
-              state.$rStatus === RecorderStatus.IntentToStart ||
-              state.$rStatus === RecorderStatus.Starting ||
-              state.$rStatus === RecorderStatus.Started
+            var shouldRecoverCanceledUnload = state.$rStatus
             var recoveryOptions =
               state.$rOptions && state.$rOptions.force
                 ? undefined
@@ -148,7 +194,15 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
         }
       )
       lifeCycle.subscribe(LifeCycleEventType.SESSION_RENEWED, function () {
+        initialSnapshotRetryAvailable = true
         if (state.$rStatus === RecorderStatus.IntentToStart) {
+          startStrategy(state.$rOptions)
+        }
+      })
+      lifeCycle.subscribe(LifeCycleEventType.VIEW_CREATED, function () {
+        initialSnapshotRetryAvailable = true
+        reconcileStoppedRecordingState()
+        if (state.$rStatus === RecorderStatus.IntentToStart && retryOnView) {
           startStrategy(state.$rOptions)
         }
       })
@@ -169,28 +223,41 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
       var cachedDeflateEncoder
       var replayWorker = compressionWorker
       var replayWorkerOwnership = compressionWorker ? 'shared' : 'none'
-      function handleDeflateWorkerFailure() {
-        var failedDeflateEncoder = cachedDeflateEncoder
-        cachedDeflateEncoder = undefined
-        stopStrategy()
-        if (failedDeflateEncoder) {
-          failedDeflateEncoder.stop()
-        }
-        if (replayWorkerOwnership === 'owned') {
-          replayWorker = undefined
-          replayWorkerOwnership = 'none'
-          replayDeflateWorkerController.reset()
-        } else if (replayWorkerOwnership === 'shared') {
-          // The compression worker belongs to the RUM transport. A replay
-          // stream failure must not terminate or reset that shared worker.
-          // Detach replay from it so an explicit restart can fall back to an
-          // isolated worker instead of remaining disabled for the whole page.
-          replayWorker = undefined
-          replayWorkerOwnership = 'none'
-        }
-      }
+      var activeDeflateFailure
       function getOrCreateDeflateEncoder() {
         if (!cachedDeflateEncoder) {
+          var handleDeflateWorkerFailure = function () {
+            if (activeDeflateFailure !== handleDeflateWorkerFailure) {
+              return
+            }
+            activeDeflateFailure = undefined
+            var shouldRetry = isRecordingInProgress()
+            var recoveryOptions = state.$rOptions
+            var failedDeflateEncoder = cachedDeflateEncoder
+            cachedDeflateEncoder = undefined
+            if (shouldRetry) {
+              stopStrategy()
+            }
+            if (failedDeflateEncoder) {
+              failedDeflateEncoder.stop()
+            }
+            if (replayWorkerOwnership === 'owned') {
+              replayWorker = undefined
+              replayWorkerOwnership = 'none'
+              replayDeflateWorkerController.reset()
+            } else if (replayWorkerOwnership === 'shared') {
+              // The compression worker belongs to the RUM transport. A replay
+              // stream failure must not terminate or reset that shared worker.
+              // Detach replay from it so a retry can fall back to an isolated
+              // worker instead of remaining disabled for the whole page.
+              replayWorker = undefined
+              replayWorkerOwnership = 'none'
+            }
+            if (shouldRetry) {
+              keepRecordingIntentAfterFailure(recoveryOptions)
+            }
+          }
+          activeDeflateFailure = handleDeflateWorkerFailure
           if (!replayWorker) {
             // Mark ownership before start(): worker creation can fail
             // synchronously and invoke the failure callback before start()
@@ -220,11 +287,9 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
         return replayDeflateWorkerController.getStatus()
       }
       startStrategy = function (options) {
+        cancelInitialSnapshotRetry()
         reconcileStoppedRecordingState()
-        if (
-          state.$rStatus === RecorderStatus.Starting ||
-          state.$rStatus === RecorderStatus.Started
-        ) {
+        if (isRecordingInProgress()) {
           if (options && options.force) {
             sessionManager.setForcedSession()
           }
@@ -239,10 +304,7 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
         }
         var session = sessionManager.findTrackedSession()
         if (!session || !session.sessionReplayAllowed) {
-          state = {
-            $rStatus: RecorderStatus.IntentToStart,
-            $rOptions: options
-          }
+          keepRecordingIntent(options)
           return
         }
 
@@ -262,9 +324,7 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
           }
           var deflateEncoder = getOrCreateDeflateEncoder()
           if (!deflateEncoder) {
-            state = {
-              $rStatus: RecorderStatus.Stopped
-            }
+            keepRecordingIntentAfterFailure(options)
             return
           }
           try {
@@ -275,14 +335,19 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
               viewContexts,
               deflateEncoder,
               undefined,
-              function () {
+              function (stopReason) {
                 if (
-                  (state.$rStatus === RecorderStatus.Starting ||
-                    state.$rStatus === RecorderStatus.Started) &&
+                  isRecordingInProgress() &&
                   state.$rToken === recordingToken
                 ) {
-                  state = { $rStatus: RecorderStatus.Stopped }
-                  notifyRecordingState(false)
+                  keepRecordingIntentAfterFailure(options)
+                  if (
+                    stopReason === 'initial_full_snapshot_serialization_timeout' &&
+                    state.$rStatus === RecorderStatus.IntentToStart &&
+                    initialSnapshotRetryAvailable
+                  ) {
+                    scheduleInitialSnapshotRetry(state)
+                  }
                 }
               }
             )
@@ -294,9 +359,7 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
               return
             }
             if (recordingImpl.isStopped && recordingImpl.isStopped()) {
-              state = {
-                $rStatus: RecorderStatus.Stopped
-              }
+              keepRecordingIntentAfterFailure(options)
               return
             }
             state = {
@@ -336,13 +399,12 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
               state.$rStatus === RecorderStatus.Starting &&
               state.$rToken === recordingToken
             ) {
-              state = { $rStatus: RecorderStatus.Stopped }
+              keepRecordingIntentAfterFailure(options)
             }
             if (
               cachedDeflateEncoder === deflateEncoder &&
               !(
-                (state.$rStatus === RecorderStatus.Starting ||
-                  state.$rStatus === RecorderStatus.Started) &&
+                isRecordingInProgress() &&
                 state.$rToken !== recordingToken
               )
             ) {
@@ -355,6 +417,7 @@ export function makeRecorderApi(startRecordingImpl, createDeflateWorkerImpl) {
       }
 
       stopStrategy = function (flushReason) {
+        cancelInitialSnapshotRetry()
         unloadRecoveryGeneration += 1
         if (state.$rStatus === RecorderStatus.Stopped) {
           return

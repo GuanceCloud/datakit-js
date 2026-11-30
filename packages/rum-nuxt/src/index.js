@@ -1,4 +1,5 @@
 import {
+  createBoundedBuffer,
   clocksNow,
   createHandlingStack,
   setTimeout
@@ -6,7 +7,7 @@ import {
 
 var activeRum
 var activeAddError
-var pendingStartCallbacks = []
+var pendingStartCallbacks = createBoundedBuffer()
 
 var TERMINAL_CATCH_ALL_PARAM = '(.*)*'
 var NESTED_CATCH_ALL_PARAM = '([^/]*)*'
@@ -199,7 +200,7 @@ export function normalizeNuxtRoutePath(path) {
 export function resetNuxtPlugin() {
   activeRum = undefined
   activeAddError = undefined
-  pendingStartCallbacks.length = 0
+  pendingStartCallbacks = createBoundedBuffer()
 }
 
 function startNuxtView(rum, route, options) {
@@ -348,23 +349,14 @@ function getRouteHash(route) {
 function whenRumStarted(callback) {
   if (activeAddError) {
     callback(activeAddError)
-  } else {
-    pendingStartCallbacks.push(callback)
+  } else if (typeof window !== 'undefined') {
+    pendingStartCallbacks.add(callback)
   }
 }
 
 function drainPendingErrors() {
   if (activeAddError) {
-    drainCallbacks(pendingStartCallbacks, function (callback) {
-      callback(activeAddError)
-    })
-  }
-}
-
-function drainCallbacks(callbacks, invoke) {
-  var pending = callbacks.splice(0, callbacks.length)
-  for (var i = 0; i < pending.length; i += 1) {
-    invoke(pending[i])
+    pendingStartCallbacks.drain(activeAddError)
   }
 }
 

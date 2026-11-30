@@ -20,6 +20,84 @@ datafluxRum.init({
 datafluxRum.startSessionReplayRecording()
 ```
 
+## 初始化结果
+
+在 `init()` 中配置 `onInitSuccess` 和 `onInitError`，即可获取初始化结果，
+`remoteConfiguration: true` 时也适用：
+
+```js
+datafluxRum.init({
+  applicationId: '<APPLICATION_ID>',
+  datakitOrigin: 'https://datakit.example.com',
+  remoteConfiguration: true,
+  onInitSuccess(result) {
+    console.log('RUM 已就绪', result.remoteConfiguration)
+  },
+  onInitError(error) {
+    console.error(error.code, error.message)
+  }
+})
+```
+
+成功回调等待远程配置、参数校验、会话存储检查和必要的压缩 Worker 握手完成。
+远程请求失败会继续使用本地配置，成功结果为 `fallback`，原因见
+`remoteConfigurationError`；其他结果为 `disabled` 或 `applied`。
+回调可能同步触发，手动视图模式可在成功回调里调用 `startView()`。
+`init()` 仍返回 `undefined`，`onReady()` 只表示 API 已加载；初始化成功不代表
+数据已送达或 Replay 已启动。
+
+完整的[回调时机、错误码与重试说明](../../docs/rum/app-access.zh.md#initialization-result)
+见应用接入文档。TypeScript 可导入 `RumInitResult`、`RumInitError`、
+`RumRemoteConfigurationError` 类型。
+
+## 访客标识请求头
+
+可以为命中的 XHR 和 Fetch 请求注入稳定、匿名且独立于链路追踪的访客标识，
+同时将相同值写入 RUM 事件的 `context.visitor_id`：
+
+```js
+datafluxRum.init({
+  // ...
+  visitorId: {
+    enabled: true,
+    header: 'x-rum-visitor-id',
+    match: [
+      'https://api.example.com/',
+      /^https:\/\/gateway\.example\.com\//,
+      function (url) {
+        return url.indexOf('/security/') !== -1
+      }
+    ],
+    ttlHours: 24
+  }
+})
+```
+
+- `header` 必须为合法的小写可写请求头，不能使用鉴权、CSRF、签名、链路追踪请求头或 SDK 资源关联头 `x-rum-resource-id`。
+- `match` 支持 URL 前缀字符串、`RegExp` 和 `(url) => boolean` 函数；字符串只会在其声明的同一 Origin 内命中，不会匹配名称前缀相同的其他域名。
+- 未命中 `match` 的请求保留原有请求头，包括 `injectTraceHeader` 提供的头。
+- `context.visitor_id` 由 SDK 管理，全局、View 和事件自定义上下文中的同名字段不会覆盖它；匹配的 Resource 事件保留请求发起时的 ID。`beforeSend` 仍可修改或删除上下文字段。
+- 默认有效期为 24 小时；优先持久化到 `localStorage`，不可用时依次降级到
+  `sessionStorage` 和当前页面内存，降级后也不会按请求重新生成；存在多级有效记录时使用最新记录，避免刷新后恢复轮转前的旧值。
+- 用户成功退出登录或切换账户后调用 `datafluxRum.resetVisitorId()`；不要在 401、未认证请求等可能重复触发的失败分支调用，否则会持续换桶并绕过限流。
+- 跨域请求会触发 CORS 预检，服务端必须允许该自定义请求头。
+- 访客标识只能用于限流分桶和可观测性关联，不能用于鉴权、租户隔离或审计。
+- 访客标识可被客户端伪造，限流处罚时间应保持较短，避免攻击者冒用其他访客 ID
+  造成长时间误封。
+
+### WebView 与 App 统一
+
+开启 `visitorId.enabled` 后，若当前域名允许使用观测云 bridge，SDK 优先读取
+`window.FTWebViewJavascriptBridge.getVisitorid()` 的同步返回值，原样用于请求头和
+`context.visitor_id`。需使用包含该接口的移动 SDK 版本，返回当前原生 ID（1–256 个非空白可打印
+ASCII 字符）；仅接入旧版 App SDK 不代表已有此能力。
+
+App ID 不写入 Web 存储，不受 Web `ttlHours` 影响；此时 Web `resetVisitorId()` 无操作，
+退出或切换账户后应由 App 统一轮转。SDK 每次读取最新原生 ID，在途 Resource 仍保留
+请求发起时的 ID。无方法、未就绪、返回非法值、读取异常或域名未获准时自动回退到上述
+Web 生成逻辑；bridge 后续可用时自动采用 App ID。异步消息桥需先将原生 ID 同步到 JS
+缓存，再由该方法同步返回，不能直接返回 Promise。
+
 ## Session Replay
 
 启用 Session Replay 至少需要：

@@ -55,6 +55,16 @@ describe('startRecording', () => {
     }
   }
 
+  function getTimeAnchorWriteCount(encoder) {
+    return encoder.write.calls
+      .allArgs()
+      .filter(
+        (args) =>
+          typeof args[0] === 'string' &&
+          args[0].indexOf(SESSION_REPLAY_TIME_ANCHOR_TAG) !== -1
+      ).length
+  }
+
   function parseBridgePayloads(sendEvent) {
     return sendEvent.calls.allArgs().map((args) => JSON.parse(args[0]))
   }
@@ -73,6 +83,7 @@ describe('startRecording', () => {
   it('should send replay records through the event bridge and react to view lifecycle events', (done) => {
     const sendEvent = jasmine.createSpy('sendEvent')
     const lifeCycle = new LifeCycle()
+    const viewUrl = 'https://example.com/app#/profile?tab=summary'
 
     window.FTWebViewJavascriptBridge = {
       getAllowedWebViewHosts: () => '["localhost"]',
@@ -86,12 +97,13 @@ describe('startRecording', () => {
       },
       {},
       {
-        findView: () => ({ id: 'view-current' })
+        findView: () => ({ id: 'view-current' }),
+        $rGetDocumentUrl: () => viewUrl
       }
     )
 
     const initialPayloads = parseBridgePayloads(sendEvent)
-    expect(initialPayloads.some((payload) => payload.data.type === RecordType.Meta)).toBeTrue()
+    expect(initialPayloads.find(payload => payload.data.type === RecordType.Meta).data.data.href).toBe(viewUrl)
     expect(initialPayloads.some((payload) => payload.data.type === RecordType.FullSnapshot)).toBeTrue()
 
     sendEvent.calls.reset()
@@ -908,6 +920,166 @@ describe('startRecording', () => {
     )
   })
 
+  it('should keep only the first page-hidden time anchor while hidden', () => {
+    const originalVisibilityStateDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      'visibilityState'
+    )
+    jasmine.clock().install()
+    jasmine.clock().mockDate(new Date(1000))
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible'
+    })
+    const lifeCycle = new LifeCycle()
+    const encoder = createEncoder()
+    let recording
+
+    try {
+      recording = startRecording(
+        lifeCycle,
+        {
+          defaultPrivacyLevel: 'mask-user-input'
+        },
+        {
+          findTrackedSession: () => ({
+            id: 'session-1',
+            sessionReplayAllowed: true
+          })
+        },
+        {
+          findView: () => ({ id: 'view-current' })
+        },
+        encoder,
+        {
+          send: jasmine.createSpy('send'),
+          sendOnExit: jasmine.createSpy('sendOnExit')
+        }
+      )
+      encoder.write.calls.reset()
+
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden'
+      })
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
+        reason: PageExitReason.HIDDEN
+      })
+
+      expect(recording.isStopped()).toBeFalse()
+      expect(getTimeAnchorWriteCount(encoder)).toBe(1)
+
+      jasmine.clock().tick(60 * SESSION_REPLAY_TIME_ANCHOR_INTERVAL)
+      expect(recording.isStopped()).toBeFalse()
+      expect(getTimeAnchorWriteCount(encoder)).toBe(1)
+
+      jasmine.clock().tick(1)
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
+        reason: PageExitReason.FROZEN
+      })
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
+        reason: PageExitReason.PAGEHIDE
+      })
+
+      expect(getTimeAnchorWriteCount(encoder)).toBe(1)
+
+      // Session expiration and the public manual stop both reach this same
+      // undefined-reason recording stop path.
+      recording.stop()
+
+      expect(recording.isStopped()).toBeTrue()
+      expect(getTimeAnchorWriteCount(encoder)).toBe(1)
+    } finally {
+      if (recording) {
+        recording.stop()
+      }
+      jasmine.clock().uninstall()
+      if (originalVisibilityStateDescriptor) {
+        Object.defineProperty(
+          document,
+          'visibilityState',
+          originalVisibilityStateDescriptor
+        )
+      } else {
+        delete document.visibilityState
+      }
+    }
+  })
+
+  it('should restore the final time anchor after the hidden page becomes visible', () => {
+    const originalVisibilityStateDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      'visibilityState'
+    )
+    jasmine.clock().install()
+    jasmine.clock().mockDate(new Date(1000))
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      value: 'visible'
+    })
+    const lifeCycle = new LifeCycle()
+    const encoder = createEncoder()
+    let recording
+
+    try {
+      recording = startRecording(
+        lifeCycle,
+        {
+          defaultPrivacyLevel: 'mask-user-input'
+        },
+        {
+          findTrackedSession: () => ({
+            id: 'session-1',
+            sessionReplayAllowed: true
+          })
+        },
+        {
+          findView: () => ({ id: 'view-current' })
+        },
+        encoder,
+        {
+          send: jasmine.createSpy('send'),
+          sendOnExit: jasmine.createSpy('sendOnExit')
+        }
+      )
+      encoder.write.calls.reset()
+
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden'
+      })
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
+        reason: PageExitReason.HIDDEN
+      })
+
+      expect(getTimeAnchorWriteCount(encoder)).toBe(1)
+
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible'
+      })
+      jasmine.clock().tick(1)
+      recording.stop()
+
+      expect(recording.isStopped()).toBeTrue()
+      expect(getTimeAnchorWriteCount(encoder)).toBe(2)
+    } finally {
+      if (recording) {
+        recording.stop()
+      }
+      jasmine.clock().uninstall()
+      if (originalVisibilityStateDescriptor) {
+        Object.defineProperty(
+          document,
+          'visibilityState',
+          originalVisibilityStateDescriptor
+        )
+      } else {
+        delete document.visibilityState
+      }
+    }
+  })
+
   it('should use the page-exit transport when stopped during unload', () => {
     const lifeCycle = new LifeCycle()
     const encoder = createEncoder()
@@ -942,6 +1114,35 @@ describe('startRecording', () => {
 
     expect(httpRequest.sendOnExit).toHaveBeenCalledTimes(1)
     expect(httpRequest.send).not.toHaveBeenCalled()
+  })
+
+  it('should skip recorder preparation and segment creation on terminal pagehide', () => {
+    const lifeCycle = new LifeCycle()
+    const recordApi = createRecordApi()
+    recordApi.flushScheduledFullSnapshot = jasmine.createSpy('flushScheduledFullSnapshot')
+    const encoder = createEncoder()
+    const request = { send: jasmine.createSpy('send'), sendOnExit: jasmine.createSpy('sendOnExit') }
+    const recording = startRecording(
+      lifeCycle, { defaultPrivacyLevel: 'mask-user-input' },
+      { findTrackedSession: () => ({ id: 'session-1', sessionReplayAllowed: true }) },
+      { findView: () => ({ id: 'view-1' }) }, encoder, request,
+      undefined, undefined, () => recordApi
+    )
+    try {
+      encoder.write.calls.reset()
+      lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, { reason: PageExitReason.PAGE_TERMINATED })
+      expect(recordApi.flushMutations).not.toHaveBeenCalled()
+      expect(recordApi.$rFlushCanvasCommands).not.toHaveBeenCalled()
+      expect(recordApi.flushScheduledFullSnapshot).not.toHaveBeenCalled()
+      expect(recordApi.$rEmitTimeAnchor).not.toHaveBeenCalled()
+      expect(recordApi.stop).not.toHaveBeenCalled()
+      expect(encoder.write).not.toHaveBeenCalled()
+      expect(encoder.finish).not.toHaveBeenCalled()
+      expect(request.send).not.toHaveBeenCalled()
+      expect(request.sendOnExit).not.toHaveBeenCalled()
+    } finally {
+      recording.stop()
+    }
   })
 
   it('should force the bounded mutation drain before the unload segment closes', () => {

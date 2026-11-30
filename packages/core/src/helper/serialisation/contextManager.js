@@ -1,4 +1,5 @@
 import { assign, deepClone, getType } from '../tools'
+import { isSafeKey } from '../isSafeKey'
 import { sanitize } from '../sanitize'
 import { Observable } from '../observable'
 import { display } from '../display'
@@ -49,13 +50,10 @@ export function createContextManager(
     },
 
     setContextProperty: (key, property) => {
-      const propertyContext = {}
-      Object.defineProperty(propertyContext, key, {
-        configurable: true,
-        enumerable: true,
-        value: property,
-        writable: true
-      })
+      if (typeof key !== 'symbol') key = String(key)
+      if (!isSafeKey(key)) return
+      const propertyContext = Object.create(null)
+      propertyContext[key] = property
       context[key] = sanitize(
         ensureProperties(propertyContext, propertiesConfig, name)[key]
       )

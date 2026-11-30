@@ -106,10 +106,17 @@ load 或重定向流程尚未成功结束时，不会提前创建 View。
 | guard 通过后 resolver、lazy load 等后续阶段失败 | 不创建新 View |
 | URL 重定向 | 使用 `urlAfterRedirects` |
 | 只修改 query | 不创建新 View |
-| 只修改 hash | 不创建新 View |
+| 使用 `#/…` 哈希路由 | View URL 保留浏览器路径和路由片段，仅采集片段内的查询参数。会话回放快照中的页面地址和后续 View 的来源地址沿用这一规则。 |
+| 只修改页面锚点 | 不创建新 View |
 | 动态路由 | 使用 `/users/:id` 等 `routeConfig.path` 模板 |
 | 辅助 outlet | 默认只沿 primary outlet 生成 View 名称 |
 | `**` 通配路由 | 使用实际 URL segment |
+
+配置校验通过后，插件订阅 Router，并用当时已完成导航的路由创建首个 View。如果初始化失败，可以更换 Router 或命名函数后重试。使用远程配置时，首个路由以配置就绪时的 Router 快照为准。
+
+使用 `#/` 路由时，首屏 HTML Resource 记录文档请求的路径，省略文档查询串和路由片段。路由的查询参数仍可在对应的 View 中查看。
+
+Angular 文档的首个 Router View 会从浏览器提供的来源地址中移除查询串。同一文档内切换 View 时，来源地址取自上一个 View。
 
 每个 Router View 都会带上：
 

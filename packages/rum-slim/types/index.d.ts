@@ -1,8 +1,24 @@
 import type {
   Context,
   RumInitConfiguration,
+  RumLegacyInitConfiguration,
   RumSiteInitConfiguration,
   User
+} from '@cloudcare/browser-core'
+export { TraceType } from '@cloudcare/browser-core'
+export type {
+  Context,
+  User,
+  RumEvent,
+  RumFetchResourceEvent,
+  RumSyntheticsContext,
+  RumInitResult,
+  RumInitError,
+  RumRemoteConfigurationError,
+  MatchOption,
+  OriginMatchOption,
+  TraceTypeValue,
+  TracingOption
 } from '@cloudcare/browser-core'
 
 export interface InternalContext {
@@ -59,6 +75,8 @@ export interface ResourceTrackerSnapshot {
 }
 
 export interface ViewOptions {
+  /** @internal The Angular router plugin excludes the document query from hash routes. */
+  excludeHashRouteOuterQuery?: boolean
   name?: string | undefined
   service?: string | undefined
   version?: string | undefined
@@ -87,6 +105,8 @@ export interface RumPluginContext {
   addError: (error: RumPluginError) => void
   publicApi: RumPluginApi
   rum: RumPluginApi
+  /** Register during onInit to run after configuration validation and before the initial View. */
+  onConfigurationReady?: (callback: () => void) => void
   initConfiguration: RumSlimPluginInitConfiguration
 }
 
@@ -144,13 +164,20 @@ export type RumSlimSiteInitConfiguration = Omit<
   RumSiteInitConfiguration,
   RumSlimUnsupportedInitOption
 >
+/** @deprecated Use RumSlimInitConfiguration with datakitOrigin instead. */
+export type RumSlimLegacyInitConfiguration = Omit<
+  RumLegacyInitConfiguration,
+  RumSlimUnsupportedInitOption
+>
 export type RumSlimPluginInitConfiguration = (
   | RumSlimInitConfiguration
+  | RumSlimLegacyInitConfiguration
   | RumSlimSiteInitConfiguration
 ) & {
   plugins?: RumPlugin[] | undefined
 }
 
+/** On API construction failure, collection is disabled; methods remain callable and context getters return empty objects. */
 export declare const datafluxRum: {
   init: (initConfiguration: RumSlimPluginInitConfiguration) => void
   startView: (options?: string | ViewOptions) => void
@@ -165,9 +192,12 @@ export declare const datafluxRum: {
   getGlobalContext: () => Context
   setGlobalContext: (context: any) => void
   clearGlobalContext: () => void
+  /** Rotates the Web-generated Visitor ID immediately. No-op while an allowed native bridge provides a valid Visitor ID; the App owns its rotation. */
+  resetVisitorId: () => void
   getInternalContext: (
     startTime?: number | undefined
   ) => InternalContext | undefined
+  /** Returns a clone of the accepted configuration, including resolved overrides. Available before the first manual view; does not prove initialization succeeded. */
   getInitConfiguration: () =>
     | RumSlimPluginInitConfiguration
     | undefined
@@ -190,6 +220,14 @@ export declare const datafluxRum: {
   clearUser: () => void
   stopSession: () => void
   startSession: (options?: StartSessionOptions) => void
+  /**
+   * Forces the current session to be tracked without waiting for an error, assigning an ID if needed.
+   * Each call immediately sends the current view with the latest user, global,
+   * and view context, including calls on an already forced session.
+   * Preserves the current active session and view IDs; an expired session renews.
+   * Set user and context before calling. Each call requests one immediate View
+   * send through beforeSend and the usual transport limits and retries.
+   */
   setForcedSession: () => void
   createResourceTrackerId: () => string
   setResourceContext: (trackerId: string, context: Context) => void

@@ -3,12 +3,13 @@ import type {
   ConsoleApiName,
   RawReportType,
   SiteInitConfiguration,
-  DatakitInitConfiguration
+  DatakitInitConfiguration,
+  LegacyDatakitInitConfiguration
 } from '@cloudcare/browser-core'
 export interface LogsBaseInitConfiguration extends InitConfiguration {
   forwardErrorsToLogs?: boolean | undefined
-  forwardConsoleLogs?: ConsoleApiName[] | undefined
-  forwardReports?: RawReportType[] | undefined
+  forwardConsoleLogs?: ConsoleApiName[] | 'all' | undefined
+  forwardReports?: RawReportType[] | 'all' | undefined
   requestErrorResponseLengthLimit?: number
 }
 
@@ -17,3 +18,7 @@ export type LogsSiteConfiguration = LogsBaseInitConfiguration &
 
 export type LogsInitConfiguration = LogsBaseInitConfiguration &
   SiteInitConfiguration
+
+/** @deprecated Use LogsSiteConfiguration with datakitOrigin instead. */
+export type LogsLegacyInitConfiguration = LogsBaseInitConfiguration &
+  LegacyDatakitInitConfiguration

@@ -16,118 +16,110 @@ export const LOCK_MAX_TRIES = 100
 export const LOCK_EXPIRATION_DELAY = ONE_SECOND
 const LOCK_SEPARATOR = '--'
 const bufferedOperations = []
-let ongoingOperations
+let ongoing = false
 
-export function processSessionStoreOperations(
-  operations,
-  sessionStoreStrategy,
-  numberOfRetries = 0
-) {
-  const { isLockEnabled, persistSession, expireSession } = sessionStoreStrategy
-  const persistWithLock = function (session) {
-    return persistSession(assign({}, session, { lock: currentLock }))
-  }
-  const retrieveStore = function () {
-    const storedSession = sessionStoreStrategy.retrieveSession()
-    const lock = storedSession.lock
-    const session = assign({}, storedSession)
-    delete session.lock
+export function processSessionStoreOperations(operations, sessionStoreStrategy) {
+  let retries = 0
+  bufferedOperations.push(() => needsLockRetry(operations, sessionStoreStrategy, retries++))
+  if (!ongoing) drainOperations()
+}
 
-    return {
-      session,
-      lock: lock && !isLockExpired(lock) ? lock : undefined
+function drainOperations() {
+  ongoing = true
+  let retryScheduled = false
+  let failure
+  try {
+    while (bufferedOperations.length) {
+      try {
+        if (bufferedOperations[0]()) {
+          setTimeout(drainOperations, LOCK_RETRY_DELAY)
+          retryScheduled = true
+          break
+        }
+      } catch (error) {
+        // Preserve the first synchronous error while allowing other instances to proceed.
+        if (!failure) failure = { error }
+      }
+      bufferedOperations.shift()
     }
+  } finally {
+    ongoing = retryScheduled
+  }
+  if (failure) throw failure.error
+}
+
+function needsLockRetry(operations, sessionStoreStrategy, numberOfRetries) {
+  const { isLockEnabled, persistSession, expireSession } = sessionStoreStrategy
+  let currentLock
+  let storedLock
+  let session = readSession()
+
+  function readSession() {
+    const record = assign({}, sessionStoreStrategy.retrieveSession())
+    storedLock = record.lock
+    delete record.lock
+    if (storedLock && isLockExpired(storedLock)) storedLock = undefined
+    return record
   }
 
-  if (!ongoingOperations) {
-    ongoingOperations = operations
+  function stillOwnsLock() {
+    session = readSession()
+    return storedLock === currentLock
   }
-  if (operations !== ongoingOperations) {
-    bufferedOperations.push(operations)
-    return
+
+  function persistWithLock(value) {
+    persistSession(assign({}, value, { lock: currentLock }))
   }
+
   if (isLockEnabled && numberOfRetries >= LOCK_MAX_TRIES) {
     addTelemetryDebug('Aborted session operation after max lock retries', {
-      currentStore: retrieveStore()
+      currentStore: { session, lock: storedLock }
     })
-    next(sessionStoreStrategy)
     return
   }
-  let currentLock
-  let currentStore = retrieveStore()
-  if (isLockEnabled) {
-    // if someone has lock, retry later
-    if (currentStore.lock) {
-      retryLater(operations, sessionStoreStrategy, numberOfRetries)
-      return
+  let processedSession
+  try {
+    if (isLockEnabled) {
+      // if someone has lock, retry later
+      if (storedLock) {
+        return true
+      }
+      // acquire lock
+      currentLock = createLock()
+      persistWithLock(session)
+      // if lock is not acquired, retry later
+      if (!stillOwnsLock()) {
+        return true
+      }
     }
-    // acquire lock
-    currentLock = createLock()
-    persistWithLock(currentStore.session)
-    // if lock is not acquired, retry later
-    currentStore = retrieveStore()
-    if (currentStore.lock !== currentLock) {
-      retryLater(operations, sessionStoreStrategy, numberOfRetries)
-      return
-    }
-  }
-  let processedSession = operations.process(currentStore.session)
-  if (isLockEnabled) {
-    // if lock corrupted after process, retry later
-    currentStore = retrieveStore()
-    if (currentStore.lock !== currentLock) {
-      retryLater(operations, sessionStoreStrategy, numberOfRetries)
-      return
-    }
-  }
+    processedSession = operations.process(session)
+    if (isLockEnabled && !stillOwnsLock()) return true
 
-  if (processedSession) {
-    if (isSessionInExpiredState(processedSession)) {
+    if (processedSession && isSessionInExpiredState(processedSession)) {
       expireSession()
     } else {
-      expandSessionState(processedSession)
-      isLockEnabled
-        ? persistWithLock(processedSession)
-        : persistSession(processedSession)
-    }
-  }
-  if (isLockEnabled) {
-    // correctly handle lock around expiration would require to handle this case properly at several levels
-    // since we don't have evidence of lock issues around expiration, let's just not do the corruption check for it
-    if (!(processedSession && isSessionInExpiredState(processedSession))) {
-      // if lock corrupted after persist, retry later
-      currentStore = retrieveStore()
-      if (currentStore.lock !== currentLock) {
-        retryLater(operations, sessionStoreStrategy, numberOfRetries)
-        return
+      if (processedSession) {
+        expandSessionState(processedSession)
+        if (isLockEnabled) persistWithLock(processedSession)
+        else persistSession(processedSession)
       }
-      persistSession(currentStore.session)
-      processedSession = currentStore.session
+      if (isLockEnabled) {
+        if (!stillOwnsLock()) return true
+        persistSession(session)
+        processedSession = session
+      }
     }
+  } catch (error) {
+    // A failing operation must not unlock another tab's session or mask the original error.
+    try {
+      if (currentLock && stillOwnsLock()) persistSession(session)
+    } catch (_) {}
+    throw error
   }
   // call after even if session is not persisted in order to perform operations on
   // up-to-date session state value => the value could have been modified by another tab
   if (operations.after) {
-    operations.after(processedSession || currentStore.session)
-  }
-  next(sessionStoreStrategy)
-}
-
-function retryLater(operations, sessionStore, currentNumberOfRetries) {
-  setTimeout(function () {
-    processSessionStoreOperations(
-      operations,
-      sessionStore,
-      currentNumberOfRetries + 1
-    )
-  }, LOCK_RETRY_DELAY)
-}
-
-function next(sessionStore) {
-  ongoingOperations = undefined
-  const nextOperations = bufferedOperations.shift()
-  if (nextOperations) {
-    processSessionStoreOperations(nextOperations, sessionStore)
+    operations.after(processedSession || session)
   }
 }
 

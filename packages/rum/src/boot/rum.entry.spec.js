@@ -19,6 +19,7 @@ describe('rum.entry', () => {
     expect(rumEntry.datafluxRum).toEqual(jasmine.any(Object))
     expect(rumEntry.datafluxRum.init).toEqual(jasmine.any(Function))
     expect(rumEntry.datafluxRum.startSession).toEqual(jasmine.any(Function))
+    expect(rumEntry.datafluxRum.resetVisitorId).toEqual(jasmine.any(Function))
     expect(rumEntry.datafluxRum.startSessionReplayRecording).toEqual(
       jasmine.any(Function)
     )

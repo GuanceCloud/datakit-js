@@ -120,6 +120,138 @@ Web 应用接入支持三种方式：
     </script>
     ```
 
+### TypeScript 链路追踪配置
+
+`traceType` 支持字符串字面量，也可以使用 NPM 入口导出的 `TraceType` 常量。
+`TraceTypeValue`、`MatchOption`、`TracingOption`、`RumInitConfiguration` 和
+`RumSiteInitConfiguration` 可以直接从 `@cloudcare/browser-rum` 导入为类型。
+`TraceType` 保留原有枚举类型语义；需要单独声明字符串格式的变量时，使用
+`TraceTypeValue`，例如 `const format: TraceTypeValue = 'w3c_traceparent'`。
+配置字段可能包含枚举值或字符串；从 `getInitConfiguration()` 读取 `traceType`
+时，应使用 `TraceTypeValue | undefined` 注解。
+
+```typescript
+import { datafluxRum, TraceType, type TracingOption } from '@cloudcare/browser-rum'
+
+const tracing: TracingOption = {
+  match: 'https://api.example.com',
+  traceType: TraceType.W3C_TRACEPARENT
+}
+datafluxRum.init({
+  applicationId: 'guance',
+  datakitOrigin: 'https://datakit.example.com',
+  traceType: 'w3c_traceparent',
+  allowedTracingUrls: [tracing]
+})
+```
+
+Slim 包同样导出 `TraceType`、`TraceTypeValue`、`MatchOption` 和 `TracingOption`，其配置类型为
+`RumSlimInitConfiguration` 和 `RumSlimSiteInitConfiguration`。CDN 接入继续直接使用
+字符串配置，`TraceType` 是 NPM 模块的命名导出。
+
+## 获取初始化结果 {#initialization-result}
+
+RUM 和 RUM Slim 支持在 `init()` 配置中传入 `onInitSuccess(result)` 和
+`onInitError(error)`。这两个回调用于判断 SDK 是否就绪，适用于 NPM 和 CDN 接入。
+每次调用最多通知一次结果；业务回调抛出的异常会被隔离，不会将成功改判为失败。
+
+```js
+datafluxRum.init({
+  applicationId: 'Your Application ID',
+  site: '<PUBLIC_DATAWAY_URL>',
+  clientToken: '<CLIENT_TOKEN>',
+  remoteConfiguration: true,
+  onInitSuccess(result) {
+    if (result.remoteConfiguration === 'fallback') {
+      console.warn('远程配置已降级', result.remoteConfigurationError)
+    }
+    console.log('RUM 已就绪', result.remoteConfiguration)
+  },
+  onInitError(error) {
+    console.error('RUM 初始化失败', error.code, error.message)
+  }
+})
+```
+
+CDN 接入时，将示例中的 `datafluxRum` 替换为 `window.DATAFLUX_RUM`。
+异步加载 CDN 脚本时，仍需在 `onReady()` 内调用 `init()`。
+
+### 回调时机
+
+远程配置返回后，SDK 从当时的页面启动采集。压缩 Worker 握手只决定成功回调的时机，握手期间已启动的采集照常运行。
+
+成功回调会等待远程配置处理（若开启）、配置校验、会话存储检查和必要的压缩 Worker
+握手完成。自动视图模式还会等待 RUM 启动。手动视图模式不会等待首个 `startView()`，
+因此可在成功回调中启动视图，避免业务与 SDK 相互等待：
+
+```js
+datafluxRum.init({
+  applicationId: 'Your Application ID',
+  datakitOrigin: '<DATAKIT_ORIGIN>',
+  remoteConfiguration: true,
+  trackViewsManually: true,
+  onInitSuccess() {
+    datafluxRum.startView({ name: '首页' })
+  },
+  onInitError(error) {
+    console.error(error.code, error.message)
+  }
+})
+```
+
+回调可能同步触发，例如未启用远程配置且无需等待 Worker 时，或非法插件、重复初始化等
+在本地直接被拒绝时。不要假定回调一定在 `init()` 返回后执行；依赖的变量应先准备好。
+`init()` 仍返回 `undefined`，`await init()` 不会等待初始化。
+
+### 成功结果与远程配置降级
+
+| 字段 | 说明 |
+| --- | --- |
+| `result.remoteConfiguration` | `disabled`：未启用远程配置；`applied`：远程响应已处理；`fallback`：远程请求失败，使用本地配置。 |
+| `result.remoteConfigurationError` | 仅在 `fallback` 时提供，包含 `code`、`message`；HTTP 错误还包含数字 `status`。 |
+
+远程请求超时为 10 秒。非 200 响应、网络错误、取消、超时、非法 JSON 或非对象的
+`content` 均保留本地配置继续初始化；只有后续初始化也失败时才触发 `onInitError`。
+远程降级原因分别为 `http_error`、`network_error`、`aborted`、`timeout`、
+`invalid_response`、`request_error`。`applied` 包括有效的空配置 `{ content: {} }`，
+并不表示服务端一定覆盖了某个字段。
+
+完整 RUM 在需要压缩 Worker 时还会等待其握手，Worker 超时也为 10 秒；两阶段可能
+顺序发生，因此总等待时间可能超过 10 秒。Slim 不使用此压缩 Worker 路径。
+
+### 失败结果
+
+`error` 包含 `code` 和可读的 `message`：
+
+| `error.code` | 原因与处理 |
+| --- | --- |
+| `invalid_configuration` | 初始化参数或远程覆盖后的参数无效，修正后可再次调用 `init()`。 |
+| `invalid_plugins` | 插件配置无效，修正后可再次调用 `init()`。 |
+| `storage_unavailable` | 无可用的会话存储，检查 cookie、localStorage 或会话存储配置后重试。 |
+| `worker_initialization_failed` | 压缩 Worker 创建失败、握手报错或超时。此次初始化结束，`message` 提供失败原因。当前实例忽略后续 `init()`。若手动视图尚未启动，后续 `startView()` 也不会启动采集。修正配置后重新加载页面。 |
+| `initialization_failed` | 初始化过程中发生其他异常，检查 SDK 错误并修复后重新加载页面；不要假定已部分启动的采集器可通过再次 `init()` 重置。 |
+| `already_initialized` | SDK 正在初始化或已经初始化，此次调用被拒绝。原调用的回调仍会正常接收其结果。 |
+| `initialization_ignored` | 当前实例将初始化交给 Synthetics 注入的实例。 |
+| `sdk_disabled` | SDK API 构造失败，已进入禁用状态，排查错误后重新加载页面。 |
+
+`silentMultipleInit` 只控制重复初始化的控制台提示，不会取消 `already_initialized`
+失败回调。不要在该失败回调中无条件再次调用 `init()`。
+
+### 与其他就绪信号的区别
+
+`onReady()` 只表示 SDK API 已加载；`getRemoteConfiguration(callback)` 在配置校验
+和启动之前执行；`getInitConfiguration()` 即使初始化失败也可能返回接受的参数。
+因此这些 API 都不能替代初始化结果回调。手动视图模式下，`getInitConfiguration()`
+在成功回调内即可读取合并后的配置副本，无需先调用 `startView()`。
+
+成功回调不代表事件已上传或落库，不表示已命中会话采样或 Replay 正在录制，也不保证
+后续运行不会发生错误。插件的 `onInit` 早于远程配置请求；`onRumStart` 则等待首个视图
+真正启动，与手动视图模式下的 `onInitSuccess` 时机不同。
+
+TypeScript 用户可从 `@cloudcare/browser-rum` 或 `@cloudcare/browser-rum-slim`
+导入 `RumInitResult`、`RumInitError`、`RumRemoteConfigurationError` 类型。
+这些回调属于 RUM 初始化配置，不适用于 Logs SDK。
+
 ## 配置说明 {#config}
 
 ### 初始化参数
@@ -127,6 +259,9 @@ Web 应用接入支持三种方式：
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | --- | --- | --- | --- | --- |
 | `applicationId` | `string` | 是 |  | 观测云中创建应用后生成的应用 ID。 |
+| `remoteConfiguration` | `boolean` | 否 | `false` | 是否先请求远程配置。请求超时 10 秒，失败时使用本地配置，结果见初始化回调。 |
+| `onInitSuccess` | `(result: RumInitResult) => void` | 否 |  | 初始化成功回调，可同步触发。手动视图模式无需先启动视图。详见[初始化结果](#initialization-result)。 |
+| `onInitError` | `(error: RumInitError) => void` | 否 |  | 初始化失败或此次调用被拒绝时触发；远程请求失败但本地初始化成功走 `onInitSuccess`。 |
 | `clientToken` | `string` | Public DataWay 接入必填 |  | 公网接入 token。 |
 | `site` | `string` | Public DataWay 接入必填 |  | 公网接入地址。 |
 | `datakitOrigin` | `string` | DataKit 接入必填 |  | DataKit 上报地址，格式为 `协议 + 域名/IP + 可选端口`。 |
@@ -139,7 +274,8 @@ Web 应用接入支持三种方式：
 | `usePartitionedCrossSiteSessionCookie` | `boolean` | 否 | `false` | 是否启用 partitioned secure cross-site session cookie。 |
 | `useSecureSessionCookie` | `boolean` | 否 | `false` | 是否启用 secure session cookie。启用后，非 HTTPS 连接不会发送依赖该 cookie 的 RUM 数据。 |
 | `trackUserInteractions` | `boolean` | 否 | `false` | 是否自动采集用户行为。 |
-| `traceType` | `string` | 否 | `ddtrace` | 链路追踪类型，支持 `ddtrace`、`zipkin`、`skywalking_v3`、`jaeger`、`zipkin_single_header`、`w3c_traceparent`。 |
+| `enablePrivacyForActionName` | `boolean` | 否 | `false` | 是否让自动 Action 名称遵循 DOM 隐私级别。被遮罩的名称使用固定占位符，隐藏元素中的点击不生成自动 Action；显式配置的 Action 名称属性仍然可用。详见[保护自动 Action 名称](./tracking-user-actions.zh.md#保护自动-action-名称)。 |
+| `traceType` | `string` | 否 | `ddtrace` | 链路追踪类型，支持 `ddtrace`、`zipkin`、`skywalking_v3`、`jaeger`、`zipkin_single_header`、`w3c_traceparent`、`w3c_traceparent_64bit`。 |
 | `traceId128Bit` | `boolean` | 否 | `false` | 是否生成 128 位 `traceId`。当前适用于 `zipkin`、`jaeger`。 |
 | `allowedTracingOrigins` | `array` | 否 | `[]` | 允许注入 trace header 的 origin 列表或正则。 |
 | `allowedTracingUrls` | `array` | 否 | `[]` | 允许注入 trace header 的 URL 列表、正则或函数。 |

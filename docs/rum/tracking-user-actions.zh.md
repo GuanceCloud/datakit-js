@@ -41,6 +41,30 @@ Guance RUM 可以自动识别用户点击行为，帮助你了解关键交互的
 <button data-guance-action-name="Submit Order">Submit</button>
 ```
 
+## 保护自动 Action 名称
+
+设置 `enablePrivacyForActionName: true` 后，SDK 会将 DOM 隐私级别应用到自动推断的 Action 名称：
+
+```javascript
+window.DATAFLUX_RUM.init({
+  // ...
+  trackUserInteractions: true,
+  enablePrivacyForActionName: true,
+  defaultPrivacyLevel: 'mask-user-input'
+})
+```
+
+该开关默认为 `false`，以保持现有应用的命名行为。开启后，SDK 会结合 `defaultPrivacyLevel` 与祖先元素上的 `data-gc-privacy` 属性或 `gc-privacy-*` 类名计算实际隐私级别。
+
+| 隐私级别 | 自动 Action 名称行为 |
+| -------- | -------------------- |
+| `allow` | 沿用现有命名策略。 |
+| `mask` | 使用固定名称 `Masked Element`，不会读取 DOM 文本或标准命名属性；允许区域中的遮罩后代文本也会被排除。 |
+| `mask-user-input` | 保护私密表单控件的文本和标准命名属性，非表单内容保持现有行为。 |
+| `hidden` | 隐藏子树中的点击不生成自动 Action。 |
+
+通过 `data-guance-action-name` 或 `actionNameAttribute` 显式指定的名称被视为应用主动提供的业务元数据，在 `mask` 和 `mask-user-input` 下仍可使用；`hidden` 子树仍不会生成自动 Action。该开关只影响自动采集的 Action 名称，通过 `addAction()` 传入的名称仍由应用自行控制。
+
 ### Shadow DOM 中的 Action 命名
 
 对于开放 Shadow DOM 内的点击，SDK 会使用实际点击元素生成 selector。Action 名称只从显式命名属性或按钮、链接、ARIA 等具有明确语义的交互元素中提取，不会将任意文本节点、表格行或卡片容器的聚合文本作为名称。

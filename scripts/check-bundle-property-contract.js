@@ -37,7 +37,7 @@ const EXTERNAL_WEBVIEW_BRIDGE_METHOD_KEYS = [
 ]
 
 // These callbacks are read directly from customer init configuration.
-const PUBLIC_INIT_CALLBACK_KEYS = ['generateTraceId', 'injectTraceHeader']
+const PUBLIC_INIT_CALLBACK_KEYS = ['generateTraceId', 'injectTraceHeader', 'onInitSuccess', 'onInitError', 'remoteConfigurationError']
 
 // A plugin passes this object into context.addError().  Its keys are read from
 // an independently built customer/plugin bundle, so they must remain stable in

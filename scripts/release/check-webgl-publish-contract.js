@@ -1,4 +1,5 @@
 const childProcess = require('child_process')
+const { parseNpmViewManifest } = require('./npm-view')
 
 const rumPackage = require('../../packages/rum/package.json')
 const rumWebGLPackage = require('../../packages/rum-webgl/package.json')
@@ -92,6 +93,7 @@ function readPublishedPackage(
       'view',
       `${packageName}@${version}`,
       '--json',
+      '--prefer-online',
       '--fetch-retries=0',
       '--fetch-timeout=10000'
     ],
@@ -99,7 +101,7 @@ function readPublishedPackage(
   )
   if (result.status === 0) {
     try {
-      const manifest = JSON.parse(result.stdout)
+      const manifest = parseNpmViewManifest(result.stdout)
       if (!manifest || manifest.version !== version) {
         throw new Error('registry returned an unexpected package manifest')
       }

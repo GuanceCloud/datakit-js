@@ -8,7 +8,7 @@ import {
   noop,
   LifeCycleEventType,
   getStatusGroup,
-  urlParse,
+  getUrlParts,
   replaceNumberCharByPath,
   tryToClone,
   readBytesFromStream,
@@ -66,7 +66,7 @@ export function startNetworkErrorCollection(configuration, lifeCycle) {
         isAborted: request.isAborted,
         handlingStack: request.handlingStack
       }
-      var urlObj = urlParse(request.url).getParse()
+      var urlObj = getUrlParts(request.url)
       lifeCycle.notify(LifeCycleEventType.RAW_LOG_COLLECTED, {
         rawLogsEvent: {
           message:

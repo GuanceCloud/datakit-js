@@ -21,6 +21,8 @@ describe('eventBridge', () => {
     window.FTWebViewJavascriptBridge = {
       getCapabilities: () => '["records"]',
       getPrivacyLevel: () => 'mask-user-input',
+      getVisitorid: function () { return this.visitorId },
+      visitorId: 'native-visitor-id',
       getAllowedWebViewHosts: () => '["example.com"]',
       sendEvent
     }
@@ -29,6 +31,7 @@ describe('eventBridge', () => {
     bridge.send('view', { id: 1 }, 'view-id')
 
     expect(bridge.getCapabilities()).toEqual(['records'])
+    expect(bridge.getVisitorId()).toBe('native-visitor-id')
     expect(bridge.getPrivacyLevel()).toBe('mask-user-input')
     expect(bridge.getAllowedWebViewHosts()).toEqual(['example.com'])
     expect(sendEvent).toHaveBeenCalledWith(
@@ -67,5 +70,12 @@ describe('eventBridge', () => {
 
     expect(getEventBridge()).toBeUndefined()
     expect(bridgeSupports(BridgeCapability.RECORDS)).toBeFalse()
+  })
+
+  it('should tolerate old bridges without a callable Visitor ID getter', () => {
+    window.FTWebViewJavascriptBridge = {}
+    expect(getEventBridge().getVisitorId()).toBeUndefined()
+    window.FTWebViewJavascriptBridge.getVisitorid = 'unsupported'
+    expect(getEventBridge().getVisitorId()).toBeUndefined()
   })
 })

@@ -43,8 +43,8 @@ export function startRumSessionManager(configuration, lifeCycle) {
     }
   )
 
-  sessionManager.expireObservable.subscribe(function () {
-    lifeCycle.notify(LifeCycleEventType.SESSION_EXPIRED)
+  sessionManager.expireObservable.subscribe(function (sessionExpirationTime) {
+    lifeCycle.notify(LifeCycleEventType.SESSION_EXPIRED, sessionExpirationTime)
   })
 
   sessionManager.renewObservable.subscribe(function () {
@@ -64,6 +64,9 @@ export function startRumSessionManager(configuration, lifeCycle) {
         if (sessionEntity) {
           sessionEntity.id = newState.id
           sessionEntity.isSessionForced = true
+          // Publish only after the current history entry becomes collectable.
+          // Renewed sessions already create and publish their own View.
+          lifeCycle.notify(LifeCycleEventType.SESSION_FORCED)
         }
       }
     }
@@ -78,15 +81,17 @@ export function startRumSessionManager(configuration, lifeCycle) {
         return
       }
       const isErrorSession =
-        session.trackingType ===
+        !session.isSessionForced &&
+        (session.trackingType ===
           RumTrackingType.TRACKED_WITH_ERROR_SESSION_AND_WITHOUT_SESSION_REPLAY ||
-        session.trackingType ===
-          RumTrackingType.TRACKED_WITH_ERROR_SESSION_AND_WITH_SESSION_REPLAY ||
-        session.trackingType ===
-          RumTrackingType.TRACKED_WITH_ERROR_SESSION_AND_WITH_ERROR_SESSION_REPLAY
+          session.trackingType ===
+            RumTrackingType.TRACKED_WITH_ERROR_SESSION_AND_WITH_SESSION_REPLAY ||
+          session.trackingType ===
+            RumTrackingType.TRACKED_WITH_ERROR_SESSION_AND_WITH_ERROR_SESSION_REPLAY)
 
       let plan = RumSessionPlan.WITHOUT_SESSION_REPLAY
       if (
+        session.isSessionForced ||
         session.trackingType ===
           RumTrackingType.TRACKED_WITH_SESSION_AND_WITH_SESSION_REPLAY ||
         session.trackingType ===
@@ -113,8 +118,7 @@ export function startRumSessionManager(configuration, lifeCycle) {
         isSessionForced: session.isSessionForced,
         sessionReplayAllowed:
           plan === RumSessionPlan.WITH_SESSION_REPLAY ||
-          plan === RumSessionPlan.WITH_ERROR_SESSION_REPLAY ||
-          session.isSessionForced
+          plan === RumSessionPlan.WITH_ERROR_SESSION_REPLAY
       }
     },
     expire: sessionManager.expire,
@@ -129,8 +133,18 @@ export function startRumSessionManager(configuration, lifeCycle) {
     sessionStateUpdateObservable: sessionManager.sessionStateUpdateObservable,
     setErrorForSession: () =>
       sessionManager.updateSessionState({ hasError: '1', ets: timeStampNow() }),
-    setForcedSession: () => {
-      sessionManager.forceSession()
+    setForcedSession: (options) => {
+      sessionManager.forceSession(
+        options && options.refreshView
+          ? (previousState) => {
+              // Activation and renewal already publish a View. Only an
+              // explicit public call needs another update when already forced.
+              if (previousState && previousState.forcedSession) {
+                lifeCycle.notify(LifeCycleEventType.SESSION_FORCED)
+              }
+            }
+          : undefined
+      )
     }
   }
 }

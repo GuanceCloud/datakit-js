@@ -2,11 +2,14 @@ import { addEventListener } from '../browser/addEventListener'
 import { display } from '../helper/display'
 import { trim } from './transportConfiguration'
 import { assign, objectEntries, getType } from '../helper/tools'
+export const REMOTE_CONFIGURATION_TIMEOUT = 10000
+
 export function fetchAndApplyRemoteConfiguration(initConfiguration, callback) {
-  fetchRemoteConfiguration(initConfiguration, (remoteInitConfiguration) => {
+  fetchRemoteConfiguration(initConfiguration, (remoteInitConfiguration, error) => {
     callback(
       applyRemoteConfiguration(initConfiguration, remoteInitConfiguration),
-      getSimpleRemoteConfiguration(initConfiguration, remoteInitConfiguration)
+      getSimpleRemoteConfiguration(initConfiguration, remoteInitConfiguration),
+      error
     )
   })
 }
@@ -33,6 +36,7 @@ const modifiableFieldPaths = {
   trackUserInteractions: 'boolean',
   trackInteractions: 'boolean',
   actionNameAttribute: 'string',
+  enablePrivacyForActionName: 'boolean',
   trackViewsManually: 'boolean',
   workerUrl: 'string',
   replayCanvasWorkerUrl: 'string',
@@ -95,25 +99,65 @@ export function applyRemoteConfiguration(
 }
 
 export function fetchRemoteConfiguration(configuration, callback) {
-  const xhr = new XMLHttpRequest()
-
-  addEventListener(xhr, 'load', function () {
-    if (xhr.status === 200) {
-      const remoteConfiguration = JSON.parse(xhr.responseText)
-      callback(remoteConfiguration.content)
-    } else {
-      callback({})
-      displayRemoteConfigurationFetchingError()
+  var completed = false
+  var listeners = []
+  function complete(content, error) {
+    if (completed) {
+      return
     }
-  })
+    completed = true
+    try {
+      listeners.forEach(function (listener) { listener.stop() })
+      if (error) display.error('Error fetching the remote configuration.')
+    } catch (_) {
+      // A host override must not prevent delivery of the settled XHR result.
+    }
+    callback(content, error)
+  }
+  function fail(code, message, status) {
+    var error = { code: code, message: message }
+    if (status !== undefined) {
+      error.status = status
+    }
+    complete({}, error)
+  }
 
-  addEventListener(xhr, 'error', function () {
-    callback({})
-    displayRemoteConfigurationFetchingError()
-  })
+  try {
+    const xhr = new XMLHttpRequest()
+    listeners.push(addEventListener(xhr, 'load', function () {
+      if (xhr.status !== 200) {
+        fail('http_error', 'Remote configuration request returned an HTTP error.', xhr.status)
+        return
+      }
+      var content
+      try {
+        var response = JSON.parse(xhr.responseText)
+        content = response && response.content
+      } catch (_) {
+        // Malformed JSON and a missing content object have the same outcome.
+      }
+      if (getType(content) !== 'object') {
+        fail('invalid_response', 'Remote configuration response is invalid.')
+        return
+      }
+      complete(content)
+    }))
+    ;[
+      ['error', 'network_error', 'Remote configuration request failed.'],
+      ['timeout', 'timeout', 'Remote configuration request timed out.'],
+      ['abort', 'aborted', 'Remote configuration request was aborted.']
+    ].forEach(function (entry) {
+      listeners.push(addEventListener(xhr, entry[0], function () {
+        fail(entry[1], entry[2])
+      }))
+    })
 
-  xhr.open('GET', buildEndpoint(configuration))
-  xhr.send()
+    xhr.open('GET', buildEndpoint(configuration))
+    xhr.timeout = REMOTE_CONFIGURATION_TIMEOUT
+    xhr.send()
+  } catch (_) {
+    fail('request_error', 'Remote configuration request could not be started.')
+  }
 }
 
 export function buildEndpoint(configuration) {
@@ -131,14 +175,9 @@ export function buildEndpoint(configuration) {
     endpoint = trim(url) + '/v1/env_variable'
   }
   endpoint += '?app_id=' + configuration.applicationId
-  //testing-openway.dataflux.cn/v1/env_variable?token=a47fb0cdddaa4561a90d941317cdbc0b&app_id=d1b454d0_22eb_11ef_9b66_95ca11aa2c6c&to_headless=true
   if (configuration.site && configuration.clientToken) {
     endpoint =
       endpoint + '&token=' + configuration.clientToken + '&to_headless=true'
   }
   return endpoint
-}
-
-function displayRemoteConfigurationFetchingError() {
-  display.error('Error fetching the remote configuration.')
 }

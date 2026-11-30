@@ -16,6 +16,23 @@ const angularDemoConfig = require('../packages/rum-angular/demo/webpack.config')
 
 const app = express()
 const webSocketSmokeIntakeEvents = []
+const visitorIdSmokeIntakeEvents = []
+// Deterministic remote-configuration responses for the initialization demo.
+app.get('/v1/env_variable', (req, res) => {
+  const applicationId = String(req.query.app_id || '')
+  const mode = applicationId.replace(/^init-callback-/, '')
+  if (mode === 'remote-http') return res.status(503).json({})
+  if (mode === 'remote-invalid') return res.type('json').send('invalid JSON')
+  if (mode === 'remote-content') return res.json({ content: [] })
+  if (mode === 'remote-network') return req.socket.destroy()
+  if (mode === 'remote-timeout') return setTimeout(() => res.json({ content: {} }), 11000)
+  const content = {}
+  if (mode === 'remote-validation') content['R.' + applicationId + '.sessionSampleRate'] = 200
+  if (mode === 'remote-applied') content['R.' + applicationId + '.env'] = 'remote-init-demo'
+  res.json({ content })
+})
+app.get('/__demo/init-worker-timeout.js', (req, res) => res.type('js').send('/* No initialization reply. */'))
+app.get('/__demo/init-worker-error.js', (req, res) => res.type('js').send('throw new Error("Demo Worker initialization failed")'))
 app.all('*', (req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*')
   // 其它配置
@@ -50,6 +67,20 @@ function captureRumIntakeRequest(req, res) {
             fields
           })
         }
+        if (
+          row.tags &&
+          row.tags.app_id === 'visitor-id-smoke' &&
+          row.fields &&
+          row.fields.visitor_id
+        ) {
+          visitorIdSmokeIntakeEvents.push({
+            receivedAt: Date.now(),
+            measurement: row.measurement,
+            runId: row.fields.visitor_id_demo_run_id,
+            visitorId: row.fields.visitor_id,
+            contextCase: row.fields.visitor_id_demo_context_case
+          })
+        }
       })
     } catch (error) {
       // Other demos can send line protocol or incomplete batches.
@@ -59,6 +90,12 @@ function captureRumIntakeRequest(req, res) {
     webSocketSmokeIntakeEvents.splice(
       0,
       webSocketSmokeIntakeEvents.length - 100
+    )
+  }
+  if (visitorIdSmokeIntakeEvents.length > 100) {
+    visitorIdSmokeIntakeEvents.splice(
+      0,
+      visitorIdSmokeIntakeEvents.length - 100
     )
   }
   res.status(204).end()
@@ -77,7 +114,46 @@ app.get('/__demo/intake', (req, res) => {
     )
   })
 })
+app.all(
+  '/__demo/visitor-id/:matcher',
+  express.text({ type: () => true, limit: '64kb' }),
+  (req, res) => {
+    const respond = () =>
+      res.json({
+        matcher: req.params.matcher,
+        visitorId: req.get('x-demo-visitor-id') || null,
+        method: req.method,
+        body: typeof req.body === 'string' ? req.body : '',
+        businessHeader: req.get('x-demo-business') || null,
+        authorizationPreserved:
+          req.get('authorization') === 'Bearer iframe-demo-value',
+        contentType: req.get('content-type') || null,
+        traceMarker: req.get('x-demo-trace') || null,
+        sdkResourceHeader: req.get('x-rum-resource-id') || null
+      })
+    const delay = Math.min(Math.max(Number(req.query.delay) || 0, 0), 2000)
+    if (delay) {
+      setTimeout(respond, delay)
+    } else {
+      respond()
+    }
+  }
+)
+app.get('/__demo/visitor-id-intake', (req, res) => {
+  const since = Number(req.query.since) || 0
+  const runId = String(req.query.run || '')
+  res.json({
+    events: visitorIdSmokeIntakeEvents.filter(
+      (event) =>
+        event.receivedAt >= since && (!runId || event.runId === runId)
+    )
+  })
+})
 app.use(express.static(path.join(__dirname, '../demo')))
+// Acceptance uses the actual minified artifacts, separate from dev middleware.
+for (const packageName of ['rum', 'rum-slim', 'logs']) {
+  app.use('/__demo/map-bundles', express.static(path.join(__dirname, '../packages', packageName, 'bundle')))
+}
 app.use(
   '/framework-react',
   express.static(path.join(__dirname, '../packages/rum-react/demo'))
@@ -110,7 +186,7 @@ for (const framework of ['react', 'vue', 'angular']) {
   )
 }
 
-const port = 8082
+const port = Number(process.env.BROWSER_SDK_DEMO_PORT) || 8082
 const server = http.createServer(app)
 const webSocketServer = new WebSocketServer({
   server,

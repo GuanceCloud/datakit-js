@@ -1,3 +1,4 @@
+import { SDKMap } from '@cloudcare/browser-core'
 import {
   assign,
   startsWith,
@@ -17,6 +18,7 @@ import {
 
 import { NodeType } from '../../../types'
 import {
+  getElementTagName,
   getTextContent,
   shouldMaskNode,
   reducePrivacyLevel,
@@ -26,6 +28,7 @@ import {
   getSerializedNodeId,
   setSerializedNodeId,
   getElementInputValue,
+  isFormValueElement,
   getHiddenElementPlaceholderSize,
   switchToAbsoluteUrl,
   createStyleSheetsSerializerTask,
@@ -38,7 +41,6 @@ import {
   STYLESHEET_SERIALIZATION_MAX_SNAPSHOT_BYTES
 } from './serializationUtils'
 import {
-  isLongDataUrl,
   sanitizeDataUrl
 } from '../../rumEventsCollection/resource/resourceUtils'
 // Those values are the only one that can be used when inheriting privacy levels from parent to
@@ -60,9 +62,8 @@ export var SERIALIZATION_MAX_ATTRIBUTE_COUNT = 1000
 export var SERIALIZATION_MAX_NODE_SOURCE_LENGTH = 200000
 export var SERIALIZATION_MAX_MUTATION_SOURCE_LENGTH = 64 * 1024
 export var SERIALIZATION_TRUNCATION_MARK = '…'
-// A full snapshot is followed by a synchronous JSON serialization before it
-// enters the asynchronous encoder. Keep that unavoidable main-thread step
-// well below the segment collection's 4 MiB backlog watermark.
+// Bound each traversal slice. A complete snapshot may span multiple slices;
+// this is not a size limit for the resulting DOM and CSS record.
 export var SERIALIZATION_MAX_APPROX_BYTES = 1024 * 1024
 var serializedNodeApproxBytes = new WeakMap()
 
@@ -473,7 +474,7 @@ export function serializeElementNode(element, options) {
 }
 
 function describeElementNode(element, options) {
-  var tagName = getValidTagName(element.tagName)
+  var tagName = getValidTagName(getElementTagName(element))
   var isSVG = isSVGElement(element) || undefined
 
   // For performance reason, we don't use getNodePrivacyLevel directly: we leverage the
@@ -512,6 +513,7 @@ function describeElementNode(element, options) {
 
   var attributes = getAttributesForPrivacyLevel(
     element,
+    tagName,
     nodePrivacyLevel,
     options
   )
@@ -677,7 +679,18 @@ function estimateSerializedNodeShallowBytes(serializedNode) {
             return
           }
           approxBytes += estimateJsonStringBytes(key) + 2
-          pendingValues.push(value[key])
+          if (
+            value === serializedNode.attributes &&
+            (serializedNode.tagName === 'link' || serializedNode.tagName === 'style') &&
+            key === '_cssText' &&
+            typeof value[key] === 'string'
+          ) {
+            // Inline CSS belongs to the whole snapshot budget, not the
+            // ordinary attribute-string limit. Count JSON escapes as usual.
+            approxBytes += estimateJsonStringBytes(value[key], true)
+          } else {
+            pendingValues.push(value[key])
+          }
         })
       }
     } else {
@@ -687,8 +700,8 @@ function estimateSerializedNodeShallowBytes(serializedNode) {
   return approxBytes
 }
 
-function estimateJsonStringBytes(value) {
-  if (value.length > SERIALIZATION_MAX_STRING_LENGTH) {
+function estimateJsonStringBytes(value, isCssText) {
+  if (!isCssText && value.length > SERIALIZATION_MAX_STRING_LENGTH) {
     return SERIALIZATION_MAX_APPROX_BYTES + 1
   }
   var bytes = 4
@@ -710,6 +723,16 @@ export function serializeAttribute(
   attributeName,
   configuration
 ) {
+  if (attributeName === 'selected' && element.localName === 'option') {
+    // Omit private selection entirely, including which option changed.
+    if (
+      nodePrivacyLevel !== NodePrivacyLevel.ALLOW ||
+      shouldMaskNode(configuration, element, nodePrivacyLevel)
+    ) {
+      return undefined
+    }
+    return element.selected ? '' : null
+  }
   if (nodePrivacyLevel === NodePrivacyLevel.HIDDEN) {
     // dup condition for direct access case
     return null
@@ -754,21 +777,7 @@ export function serializeAttribute(
     }
   }
 
-  if (!attributeValue || typeof attributeValue !== 'string') {
-    return attributeValue
-  }
-
-  // Minimum Fix for customer.
-  //   if (
-  //     attributeValue.length > MAX_ATTRIBUTE_VALUE_CHAR_LENGTH &&
-  //     attributeValue.slice(0, 5) === 'data:'
-  //   ) {
-  //     return 'data:truncated'
-  //   }
-  if (isLongDataUrl(attributeValue)) {
-    return sanitizeDataUrl(attributeValue)
-  }
-  return attributeValue
+  return sanitizeDataUrl(attributeValue)
 }
 
 /**
@@ -838,12 +847,9 @@ function transformAttribute(doc, tagName, name, value) {
   }
 }
 
-function getAttributesForPrivacyLevel(element, nodePrivacyLevel, options) {
-  if (nodePrivacyLevel === NodePrivacyLevel.HIDDEN) {
-    return {}
-  }
+function getAttributesForPrivacyLevel(element, tagName, nodePrivacyLevel, options) {
+  var isFormControl = isFormValueElement(tagName)
   var safeAttrs = {}
-  var tagName = getValidTagName(element.tagName)
   var doc = element.ownerDocument
   var serializedSourceLength = 0
   var maxNodeSourceLength = getMaxNodeSourceLength(options)
@@ -856,6 +862,13 @@ function getAttributesForPrivacyLevel(element, nodePrivacyLevel, options) {
   ) {
     var attribute = element.attributes.item(i)
     var attributeName = attribute.name
+    // Markup holds defaults. Read the current form state once, below.
+    if (
+      (attributeName === 'value' && isFormControl) ||
+      (attributeName === 'selected' && tagName === 'option')
+    ) {
+      continue
+    }
     var remainingSourceLength =
       maxNodeSourceLength -
       serializedSourceLength -
@@ -897,13 +910,7 @@ function getAttributesForPrivacyLevel(element, nodePrivacyLevel, options) {
     }
   }
 
-  if (
-    element.value &&
-    (tagName === 'textarea' ||
-      tagName === 'select' ||
-      tagName === 'option' ||
-      tagName === 'input')
-  ) {
+  if (isFormControl && (element.value || (tagName === 'option' && element.hasAttribute('value')))) {
     var formValue = getElementInputValue(
       options.configuration,
       element,
@@ -923,15 +930,11 @@ function getAttributesForPrivacyLevel(element, nodePrivacyLevel, options) {
     }
   }
 
-  /**
-   * <Option> can be selected, which occurs if its `value` matches ancestor `<Select>.value`
-   */
-  if (tagName === 'option' && nodePrivacyLevel === NodePrivacyLevel.ALLOW) {
-    // For privacy=`MASK`, all the values would be the same, so skip.
-    var optionElement = element
-    if (optionElement.selected) {
-      safeAttrs.selected = optionElement.selected
-    }
+  if (
+    tagName === 'option' &&
+    serializeAttribute(element, nodePrivacyLevel, 'selected', options.configuration) === ''
+  ) {
+    safeAttrs.selected = true
   }
 
   // remote css
@@ -1034,7 +1037,7 @@ function getStyleSheetByHref(serializationContext, doc, href) {
 
   var styleSheetByHref = serializationContext.styleSheetByHref
   if (!styleSheetByHref) {
-    styleSheetByHref = new Map()
+    styleSheetByHref = new SDKMap()
     for (var i = 0; i < doc.styleSheets.length; i += 1) {
       var styleSheet = doc.styleSheets[i]
       if (styleSheet.href) {

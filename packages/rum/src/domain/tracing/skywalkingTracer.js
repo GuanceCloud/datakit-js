@@ -1,72 +1,12 @@
-import { base64Encode, urlParse, getType } from '@cloudcare/browser-core'
-// start SkyWalking
-function uuid() {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
-    /* tslint:disable */
-    var r = (Math.random() * 16) | 0
-    /* tslint:disable */
-    var v = c === 'x' ? r : (r & 0x3) | 0x8
+import { base64Encode, getUrlParts, getType, UUID } from '@cloudcare/browser-core'
 
-    return v.toString(16)
-  })
-}
-/**
- *
- * @param {*} traceId
- * @param {*} traceSegmentId
- * @param {*} applicationId
- * @param {*} version
- * @param {*} requestUrlHost
- */
-function getSkyWalkingSw8(
-  traceId,
-  traceSegmentId,
-  applicationId,
-  env,
-  version,
-  requestUrlHost
-) {
-  try {
-    var traceIdStr = String(base64Encode(traceId))
-    var segmentId = String(base64Encode(traceSegmentId))
-    var service = String(base64Encode(applicationId + '_rum_' + env))
-    var instance = String(base64Encode(version))
-    var endpoint = String(base64Encode(window.location.href))
-    var peer = String(base64Encode(requestUrlHost))
-    var index = '0'
-    // var values = `${1}-${traceIdStr}-${segmentId}-${index}-${service}-${instance}-${endpoint}-${peer}`;
-    return (
-      '1-' +
-      traceIdStr +
-      '-' +
-      segmentId +
-      '-' +
-      index +
-      '-' +
-      service +
-      '-' +
-      instance +
-      '-' +
-      endpoint +
-      '-' +
-      peer
-    )
-  } catch (err) {
-    return ''
-  }
-}
-/**
- *
- * @param {*} configuration
- * @param {*} requestUrl
- */
 export function SkyWalkingTracer(configuration, requestUrl, traceSampled) {
-  this._spanId = uuid()
-  this._traceId = uuid()
+  this._spanId = UUID()
+  this._traceId = UUID()
   this._applicationId = configuration.applicationId
   this._env = configuration.env
   this._version = configuration.version
-  this._urlParse = urlParse(requestUrl).getParse()
+  this._urlParse = getUrlParts(requestUrl)
   this._traceSampled = traceSampled
   if (
     configuration.generateTraceId &&
@@ -94,33 +34,16 @@ SkyWalkingTracer.prototype = {
   },
   getSkyWalkingSw8: function () {
     try {
-      var traceIdStr = String(base64Encode(this.getTraceId()))
-      var segmentId = String(base64Encode(this.getSpanId()))
-      var service = String(
-        base64Encode(this._applicationId + '_rum_' + this._env)
-      )
-      var instance = String(base64Encode(this._version))
-      var endpoint = String(base64Encode(window.location.href))
-      var peer = String(base64Encode(this._urlParse.Host))
-      var index = '0'
-      // var values = `${1}-${traceIdStr}-${segmentId}-${index}-${service}-${instance}-${endpoint}-${peer}`;
-      return (
-        (this._traceSampled ? '1' : '0') +
-        '-' +
-        traceIdStr +
-        '-' +
-        segmentId +
-        '-' +
-        index +
-        '-' +
-        service +
-        '-' +
-        instance +
-        '-' +
-        endpoint +
-        '-' +
-        peer
-      )
+      return [
+        this._traceSampled ? '1' : '0',
+        base64Encode(this.getTraceId()),
+        base64Encode(this.getSpanId()),
+        '0',
+        base64Encode(this._applicationId + '_rum_' + this._env),
+        base64Encode(this._version),
+        base64Encode(window.location.pathname),
+        base64Encode(this._urlParse.Host)
+      ].join('-')
     } catch (err) {
       return ''
     }

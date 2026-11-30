@@ -1,8 +1,10 @@
 import {
   LifeCycle,
+  createPageExitObservable,
   LifeCycleEventType,
   Observable,
-  PageExitReason
+  PageExitReason,
+  SESSION_TIME_OUT_DELAY
 } from '@cloudcare/browser-core'
 import {
   trackViews,
@@ -46,6 +48,7 @@ describe('trackViews', () => {
     originalPrerendering = document.prerendering
     originalBridge = window.FTWebViewJavascriptBridge
     originalHasFocus = document.hasFocus
+    window.FTWebViewJavascriptBridge = undefined
     Object.defineProperty(document, 'visibilityState', {
       configurable: true,
       value: 'visible'
@@ -335,6 +338,7 @@ describe('trackViews', () => {
       {
         name: 'Checkout',
         service: 'checkout-ui',
+        excludeHashRouteOuterQuery: true,
         version: '3.0.0',
         context: { plan: 'pro' }
       }
@@ -349,6 +353,7 @@ describe('trackViews', () => {
       jasmine.objectContaining({
         name: 'Checkout',
         service: 'checkout-ui',
+        excludeHashRouteOuterQuery: true,
         version: '3.0.0'
       })
     )
@@ -419,19 +424,162 @@ describe('trackViews', () => {
     tracking.stop()
   })
 
-  it('should end and renew bridged WebView views across lifecycle changes', () => {
+  it('should end the view at its session boundary after delayed expiration detection', () => {
+    const lifeCycle = new LifeCycle()
+    const updatedEvents = []
+    lifeCycle.subscribe(LifeCycleEventType.VIEW_UPDATED, (event) => {
+      updatedEvents.push(event)
+    })
+    const viewStartTime = Date.now()
+    const tracking = trackViews(
+      {
+        pathname: '/checkout',
+        hash: '',
+        href: 'https://example.com/checkout'
+      },
+      lifeCycle,
+      new Observable(),
+      { excludedActivityUrls: [] },
+      new Observable(),
+      false
+    )
+
+    tracking.startView(
+      { name: 'Checkout' },
+      { relative: 0, timeStamp: viewStartTime }
+    )
+    jasmine.clock().mockDate(new Date(viewStartTime + 5 * 24 * 60 * 60 * 1000))
+    lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
+      reason: PageExitReason.UNLOADING
+    })
+    expect(updatedEvents[updatedEvents.length - 1]).toEqual(
+      jasmine.objectContaining({
+        duration: SESSION_TIME_OUT_DELAY,
+        isActive: true,
+        sessionIsActive: true
+      })
+    )
+
+    lifeCycle.notify(
+      LifeCycleEventType.SESSION_EXPIRED,
+      viewStartTime + SESSION_TIME_OUT_DELAY
+    )
+
+    expect(updatedEvents[updatedEvents.length - 1]).toEqual(
+      jasmine.objectContaining({
+        duration: SESSION_TIME_OUT_DELAY,
+        isActive: false,
+        sessionIsActive: false
+      })
+    )
+
+    tracking.stop()
+  })
+
+  it('should not end a newer view before its start time when session expiration detection is delayed', () => {
+    const lifeCycle = new LifeCycle()
+    const updatedEvents = []
+    lifeCycle.subscribe(LifeCycleEventType.VIEW_UPDATED, (event) => {
+      updatedEvents.push(event)
+    })
+    const viewStartTime = Date.now()
+    const tracking = trackViews(
+      {
+        pathname: '/checkout',
+        hash: '',
+        href: 'https://example.com/checkout'
+      },
+      lifeCycle,
+      new Observable(),
+      { excludedActivityUrls: [] },
+      new Observable(),
+      false
+    )
+
+    tracking.startView(
+      { name: 'Checkout' },
+      { relative: 0, timeStamp: viewStartTime }
+    )
+    jasmine.clock().mockDate(new Date(viewStartTime + 1000))
+
+    lifeCycle.notify(
+      LifeCycleEventType.SESSION_EXPIRED,
+      viewStartTime - 1000
+    )
+
+    expect(updatedEvents[updatedEvents.length - 1]).toEqual(
+      jasmine.objectContaining({
+        duration: 1000,
+        isActive: false,
+        sessionIsActive: false
+      })
+    )
+
+    tracking.stop()
+  })
+
+  ;[false, true].forEach(replay => {
+    it(`should refresh the same bridged View across visibility changes (Replay=${replay})`, () => {
+      window.FTWebViewJavascriptBridge = {}
+      document.hasFocus = jasmine.createSpy('hasFocus').and.returnValue(false)
+      const lifeCycle = new LifeCycle()
+      const createdEvents = []
+      const updatedEvents = []
+      const endedEvents = []
+      lifeCycle.subscribe(LifeCycleEventType.VIEW_CREATED, event => createdEvents.push(event))
+      lifeCycle.subscribe(LifeCycleEventType.VIEW_UPDATED, event => updatedEvents.push(event))
+      lifeCycle.subscribe(LifeCycleEventType.VIEW_ENDED, event => endedEvents.push(event))
+      const pageExitSubscription = createPageExitObservable().subscribe(event =>
+        lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, event))
+      const tracking = trackViews(
+        { pathname: '/flash-news', hash: '', href: 'https://example.com/flash-news' },
+        lifeCycle, new Observable(), { excludedActivityUrls: [] }, new Observable(), false,
+        { name: '/flash-news', context: { source: 'webview' } },
+        { isRecording: () => replay, recordingStateObservable: new Observable() }
+      )
+      const initialCount = updatedEvents.length
+      const initialId = createdEvents[0].id
+      ;['blur', 'blur', 'focus', 'focus', 'resume'].forEach(type =>
+        window.dispatchEvent(new Event(type)))
+      expect(updatedEvents.length).toBe(initialCount)
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))
+      expect(updatedEvents.length).toBe(initialCount + 1)
+      expect(updatedEvents[updatedEvents.length - 1].isActive).toBeTrue()
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+      expect(updatedEvents.length).toBe(initialCount + 1)
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      ;['resume', 'visibilitychange', 'pageshow'].forEach(type => window.dispatchEvent(new Event(type)))
+      jasmine.clock().tick(0)
+      expect(updatedEvents.length).toBe(initialCount + 2)
+      expect(updatedEvents.every(event => event.id === initialId)).toBeTrue()
+      expect(createdEvents.length).toBe(1)
+      expect(endedEvents.length).toBe(0)
+      expect(tracking.getViewContext()).toEqual({ source: 'webview' })
+
+      tracking.stop()
+      const stoppedCount = updatedEvents.length
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      window.dispatchEvent(new Event('visibilitychange'))
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      window.dispatchEvent(new Event('resume'))
+      jasmine.clock().tick(0)
+      expect(updatedEvents.length).toBe(stoppedCount)
+      pageExitSubscription.unsubscribe()
+    })
+  })
+
+  it('should not cap bridged WebView duration with the Web session timeout', () => {
     window.FTWebViewJavascriptBridge = {}
     document.hasFocus = jasmine.createSpy('hasFocus').and.returnValue(true)
     const lifeCycle = new LifeCycle()
-    const createdEvents = []
-    const endedEvents = []
-    lifeCycle.subscribe(LifeCycleEventType.VIEW_CREATED, (event) => {
-      createdEvents.push(event)
+    const updatedEvents = []
+    lifeCycle.subscribe(LifeCycleEventType.VIEW_UPDATED, (event) => {
+      updatedEvents.push(event)
     })
-    lifeCycle.subscribe(LifeCycleEventType.VIEW_ENDED, (event) => {
-      endedEvents.push(event)
-    })
-
+    const viewStartTime = Date.now()
     const tracking = trackViews(
       {
         pathname: '/flash-news',
@@ -442,47 +590,31 @@ describe('trackViews', () => {
       new Observable(),
       { excludedActivityUrls: [] },
       new Observable(),
-      false,
-      { name: '/flash-news', context: { source: 'webview' } }
+      false
     )
 
-    window.dispatchEvent(new Event('blur'))
-    window.dispatchEvent(new Event('blur'))
+    tracking.startView(
+      { name: '/flash-news' },
+      { relative: 0, timeStamp: viewStartTime }
+    )
+    const fiveDays = 5 * 24 * 60 * 60 * 1000
+    jasmine.clock().mockDate(new Date(viewStartTime + fiveDays))
+    lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, {
+      reason: PageExitReason.UNLOADING
+    })
 
-    expect(endedEvents.length).toBe(1)
-
-    window.dispatchEvent(new Event('focus'))
-    window.dispatchEvent(new Event('focus'))
-
-    expect(createdEvents.length).toBe(2)
-    expect(createdEvents[1]).toEqual(
+    expect(updatedEvents[updatedEvents.length - 1]).toEqual(
       jasmine.objectContaining({
-        name: '/flash-news'
+        duration: fiveDays,
+        isActive: true,
+        sessionIsActive: true
       })
     )
-    expect(tracking.getViewContext()).toEqual({ source: 'webview' })
-
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      value: 'hidden'
-    })
-    window.dispatchEvent(new Event('visibilitychange'))
-    expect(endedEvents.length).toBe(2)
-
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      value: 'visible'
-    })
-    window.dispatchEvent(new Event('resume'))
-    expect(createdEvents.length).toBe(3)
 
     tracking.stop()
-    window.dispatchEvent(new Event('blur'))
-    window.dispatchEvent(new Event('focus'))
-    expect(createdEvents.length).toBe(3)
   })
 
-  it('should end an initially unfocused bridged WebView', () => {
+  it('should preserve an initially unfocused bridged WebView', () => {
     window.FTWebViewJavascriptBridge = {}
     document.hasFocus = jasmine.createSpy('hasFocus').and.returnValue(false)
     const lifeCycle = new LifeCycle()
@@ -506,15 +638,15 @@ describe('trackViews', () => {
 
     expect(updatedEvents[updatedEvents.length - 1]).toEqual(
       jasmine.objectContaining({
-        isActive: false,
-        sessionIsActive: false
+        isActive: true,
+        sessionIsActive: true
       })
     )
 
     tracking.stop()
   })
 
-  it('should immediately end views created while a bridged WebView is inactive', () => {
+  it('should keep real background route changes without creating another View on restore', () => {
     window.FTWebViewJavascriptBridge = {}
     document.hasFocus = jasmine.createSpy('hasFocus').and.returnValue(true)
     const lifeCycle = new LifeCycle()
@@ -541,7 +673,8 @@ describe('trackViews', () => {
       true
     )
 
-    window.dispatchEvent(new Event('blur'))
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    window.dispatchEvent(new Event('visibilitychange'))
     locationChangeObservable.notify({
       oldLocation: { pathname: '/flash-news', hash: '' },
       newLocation: { pathname: '/detail', hash: '' }
@@ -551,16 +684,18 @@ describe('trackViews', () => {
     expect(updatedEvents[updatedEvents.length - 1]).toEqual(
       jasmine.objectContaining({
         duration: 0,
-        isActive: false,
-        sessionIsActive: false
+        isActive: true,
+        sessionIsActive: true
       })
     )
 
-    jasmine.clock().tick(24 * 60 * 60 * 1000)
-    expect(updatedEvents[updatedEvents.length - 1].duration).toBe(0)
-
+    const routeId = createdEvents[1].id
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    window.dispatchEvent(new Event('visibilitychange'))
     window.dispatchEvent(new Event('focus'))
-    expect(createdEvents.length).toBe(3)
+    jasmine.clock().tick(0)
+    expect(createdEvents.length).toBe(2)
+    expect(updatedEvents[updatedEvents.length - 1].id).toBe(routeId)
 
     tracking.stop()
   })
@@ -586,6 +721,7 @@ describe('trackViews', () => {
       new Observable(),
       false
     )
+    expect(document.hasFocus).not.toHaveBeenCalled()
 
     window.dispatchEvent(new Event('blur'))
     window.dispatchEvent(new Event('focus'))
@@ -602,7 +738,6 @@ describe('trackViews', () => {
 
     expect(createdSpy).toHaveBeenCalledTimes(1)
     expect(endedSpy).not.toHaveBeenCalled()
-    expect(document.hasFocus).not.toHaveBeenCalled()
 
     tracking.stop()
   })
@@ -871,7 +1006,7 @@ describe('trackViews', () => {
     tracking.stop()
   })
 
-  it('should preserve unloading as the only page-exit update without Replay', () => {
+  it('should update on unloading and terminal pagehide without Replay', () => {
     const lifeCycle = new LifeCycle()
     const updatedEvents = []
 
@@ -896,14 +1031,19 @@ describe('trackViews', () => {
       PageExitReason.HIDDEN,
       PageExitReason.FROZEN,
       PageExitReason.PAGEHIDE,
+      PageExitReason.PAGE_TERMINATED,
       PageExitReason.UNLOADING
     ]
     const updatesBeforeExit = updatedEvents.length
     exitReasons.forEach((reason) => {
+      const previousCount = updatedEvents.length
       lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, { reason })
+      expect(updatedEvents.length).toBe(previousCount + (
+        reason === PageExitReason.UNLOADING || reason === PageExitReason.PAGE_TERMINATED ? 1 : 0
+      ))
     })
 
-    expect(updatedEvents.length).toBe(updatesBeforeExit + 1)
+    expect(updatedEvents.length).toBe(updatesBeforeExit + 2)
     expect(updatedEvents[updatedEvents.length - 1]).toEqual(
       jasmine.objectContaining({
         isActive: true,
@@ -916,7 +1056,7 @@ describe('trackViews', () => {
     tracking.stop()
   })
 
-  it('should flush every page-exit boundary while Session Replay is recording', () => {
+  it('should update page-exit boundaries while Session Replay is recording', () => {
     const lifeCycle = new LifeCycle()
     const updatedEvents = []
     const recorderApi = {
@@ -946,11 +1086,14 @@ describe('trackViews', () => {
       PageExitReason.HIDDEN,
       PageExitReason.FROZEN,
       PageExitReason.PAGEHIDE,
+      PageExitReason.PAGE_TERMINATED,
       PageExitReason.UNLOADING
     ]
     const updatesBeforeExit = updatedEvents.length
     exitReasons.forEach((reason) => {
+      const previousCount = updatedEvents.length
       lifeCycle.notify(LifeCycleEventType.PAGE_EXITED, { reason })
+      expect(updatedEvents.length).toBe(previousCount + 1)
     })
 
     expect(updatedEvents.length).toBe(updatesBeforeExit + exitReasons.length)

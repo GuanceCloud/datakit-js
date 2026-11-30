@@ -66,7 +66,7 @@ describe('configuration', () => {
     expect(configuration.storeContextsToLocal).toBeTrue()
     expect(configuration.sendContentTypeByJson).toBeTrue()
     expect(configuration.retryMaxSize).toBe(10)
-    expect(configuration.isOpenWay).toBeFalsy()
+    expect(configuration.isOpenWay).toBeFalse()
 
     configuration.beforeSend({ type: 'view' })
 
@@ -87,7 +87,7 @@ describe('configuration', () => {
       retryMaxSize: 0
     })
 
-    expect(configuration.isOpenWay).toBe('token-1')
+    expect(configuration.isOpenWay).toBeTrue()
     expect(configuration.telemetrySampleRate).toBe(40)
     expect(configuration.telemetryEnabled).toBeFalse()
     expect(configuration.silentMultipleInit).toBeTrue()

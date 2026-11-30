@@ -145,6 +145,7 @@ describe('viewCollection', () => {
     expect(event.rawRumEvent.view.name).toBe('Products')
     expect(event.rawRumEvent.view.loading_type).toBe('initial_load')
     expect(event.rawRumEvent.view.navigation_type).toBe('push')
+    expect(event.rawRumEvent.view.cumulative_layout_shift_time).toBe(40000000)
     expect(event.rawRumEvent.view.loading_time).toBe(30000000)
     expect(event.rawRumEvent.view.first_contentful_paint).toBe(15000000)
     expect(event.rawRumEvent.view.largest_contentful_paint).toBe(25000000)

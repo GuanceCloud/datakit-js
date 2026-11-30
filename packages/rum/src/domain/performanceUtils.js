@@ -9,12 +9,28 @@ export function getNavigationEntry() {
     var navigationEntry = performance.getEntriesByType(
       RumPerformanceEntryType.NAVIGATION
     )[0]
-    if (navigationEntry) {
+    // WebKit 26.4 can populate loadEventEnd while leaving DOM timings at zero.
+    // Try legacy timing, but retain the native entry if it is not more complete.
+    if (
+      navigationEntry &&
+      !(navigationEntry.loadEventEnd > 0 && navigationEntry.domComplete <= 0)
+    ) {
       return navigationEntry
     }
   }
 
   var timings = computeTimingsFromDeprecatedPerformanceTiming()
+  if (
+    navigationEntry &&
+    !(
+      isFinite(timings.loadEventEnd) &&
+      timings.loadEventEnd > 0 &&
+      timings.domComplete > 0 &&
+      timings.domComplete <= timings.loadEventEnd
+    )
+  ) {
+    return navigationEntry
+  }
   var entry = assign(
     {
       entryType: RumPerformanceEntryType.NAVIGATION,

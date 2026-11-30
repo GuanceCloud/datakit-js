@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Error source location smoke test</title>
+  </head>
+  <body>
+    <h1>错误行号回归验证</h1>
+    <p>验证浏览器提供的位置、原始堆栈保留及无位置错误。默认使用本地接收端。</p>
+    <pre id="result">准备中…</pre>
+    <script>
+      ;(function () {
+        var params = new URLSearchParams(location.search)
+        var sdkName = params.get('sdk') === 'logs' ? 'logs' : 'rum'
+        var privacy = params.get('privacy') || 'mask'
+        var runId = params.get('run') || String(Date.now())
+        // Optional test intake configuration stays in the browser session.
+        var intake = JSON.parse(
+          sessionStorage.getItem('error-location-smoke-intake') || '{}'
+        )
+        var result = (window.__errorLocationSmoke = {
+          runId: runId,
+          sdk: sdkName,
+          privacy: privacy,
+          completed: false,
+          passed: false,
+          events: [],
+          checks: []
+        })
+        var stage
+        var locations = {}
+        var rejectionDone
+        var objectUrls = []
+
+        function render() {
+          document.getElementById('result').textContent = JSON.stringify(result, null, 2)
+        }
+
+        window.addEventListener('error', function (event) {
+          locations[stage] = {
+            url: event.filename,
+            line: event.lineno,
+            column: event.colno,
+            stack: event.error && event.error.stack
+          }
+          event.preventDefault()
+        })
+        window.addEventListener('unhandledrejection', function (event) {
+          event.preventDefault()
+          if (rejectionDone) {
+            setTimeout(rejectionDone, 0)
+          }
+        })
+
+        function blobUrl(source) {
+          var url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }))
+          objectUrls.push(url)
+          return url
+        }
+
+        function loadScript(name, source) {
+          stage = name
+          return new Promise(function (resolve) {
+            var script = document.createElement('script')
+            script.onload = script.onerror = function () {
+              script.remove()
+              setTimeout(resolve, 0)
+            }
+            script.src = blobUrl(source)
+            document.head.appendChild(script)
+          })
+        }
+
+        function captured(name) {
+          return result.events.filter(function (event) { return event.stage === name })[0]
+        }
+
+        function check(name, passed) {
+          result.checks.push({ name: name, passed: !!passed })
+        }
+
+        async function run() {
+          await loadScript('parse-error', 'function unfinished() {\n')
+          await loadScript('missing-stack', "var error = new Error('missing stack'); error.stack = undefined; throw error;\n")
+          await loadScript('unparsable-stack', "var error = new Error('unparsable stack'); error.stack = 'unknown format'; throw error;\n")
+          await loadScript('existing-stack', "function fail() { throw new Error('existing stack'); }\nfail();\n")
+
+          ;['parse-error', 'missing-stack', 'unparsable-stack'].forEach(function (name) {
+            var position = locations[name]
+            var event = captured(name)
+            var suffix = position && position.url + ':' + position.line + (position.column > 0 ? ':' + position.column : '')
+            check(name, event && suffix && event.stack.indexOf(suffix) !== -1)
+          })
+          check('existing-stack', captured('existing-stack') && captured('existing-stack').stack.indexOf('at fail @ ') !== -1)
+
+          stage = 'no-error-object'
+          window.onerror('Uncaught SyntaxError: no error object', location.href, 17, 8)
+          check(stage, captured(stage) && captured(stage).stack.indexOf(location.href + ':17:8') !== -1)
+
+          stage = 'no-column'
+          var error = new SyntaxError('missing column')
+          error.stack = String(error)
+          window.onerror(error.message, location.href, 18, 0, error)
+          check(stage, captured(stage) && captured(stage).stack.endsWith(location.href + ':18'))
+
+          stage = 'no-position'
+          error = new SyntaxError('missing position')
+          error.stack = String(error)
+          window.onerror(error.message, '', 0, 0, error)
+          check(stage, captured(stage) && captured(stage).stack === String(error))
+
+          stage = 'stackless-rejection'
+          await new Promise(function (resolve) {
+            rejectionDone = resolve
+            import(blobUrl('export function unfinished() {\n'))
+          })
+          rejectionDone = undefined
+          check(stage, captured(stage) && captured(stage).stack === 'SyntaxError: Unexpected end of input')
+
+          result.nativeLocations = locations
+          result.passed = result.checks.every(function (entry) { return entry.passed })
+          result.completed = true
+          objectUrls.forEach(function (url) { URL.revokeObjectURL(url) })
+          render()
+          // Flush the real transport. Intake HTTP status and platform read-back
+          // must be checked separately before calling this end-to-end validated.
+          window.dispatchEvent(new Event('beforeunload'))
+        }
+
+        var script = document.createElement('script')
+        script.src = './dataflux-' + sdkName + '.js'
+        script.onload = function () {
+          var sdk = sdkName === 'rum' ? window.DATAFLUX_RUM : window.DATAFLUX_LOGS
+          sdk.init(Object.assign({
+            applicationId: 'error-location-smoke',
+            datakitOrigin: intake.site ? undefined : location.origin
+          }, intake, {
+            service: 'browser-sdk-error-location-smoke',
+            env: 'sdk-validation',
+            version: runId + '-' + sdkName + '-' + privacy,
+            sessionSampleRate: 100,
+            sampleRate: 100,
+            sessionReplaySampleRate: 0,
+            sessionReplayOnErrorSampleRate: 0,
+            defaultPrivacyLevel: privacy,
+            forwardErrorsToLogs: true,
+            sendContentTypeByJson: sdkName === 'rum',
+            beforeSend: function (event) {
+              if (!event.error) return false
+              result.events.push({
+                stage: stage,
+                message: event.error.message || event.message,
+                stack: event.error.stack,
+                source: event.error.source || event.origin
+              })
+              return true
+            }
+          }))
+          run().catch(function (error) {
+            result.failure = error.message
+            result.completed = true
+            render()
+          })
+        }
+        document.head.appendChild(script)
+      })()
+    </script>
+  </body>
+</html>

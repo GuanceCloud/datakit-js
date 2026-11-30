@@ -34,6 +34,104 @@ function createClick(overrides) {
 }
 
 describe('trackClickActions', () => {
+  describe('action name privacy', () => {
+    function collectActionForTarget(target, configuration) {
+      jasmine.clock().install()
+      const lifeCycle = new LifeCycle()
+      const domMutationObservable = new Observable()
+      const actions = []
+      document.body.appendChild(target)
+      const collection = trackClickActions(lifeCycle, domMutationObservable, {
+        excludedActivityUrls: [],
+        defaultPrivacyLevel: 'allow',
+        ...configuration
+      })
+      lifeCycle.subscribe(LifeCycleEventType.AUTO_ACTION_COMPLETED, (action) => {
+        actions.push(action)
+      })
+
+      function dispatchPointerEvent(type) {
+        const event = new Event(type, { bubbles: true })
+        Object.assign(event, {
+          isPrimary: true,
+          clientX: 0,
+          clientY: 0
+        })
+        target.dispatchEvent(event)
+      }
+
+      try {
+        dispatchPointerEvent('pointerdown')
+        dispatchPointerEvent('pointerup')
+        jasmine.clock().tick(1100)
+        return actions
+      } finally {
+        collection.stop()
+        target.remove()
+        jasmine.clock().uninstall()
+      }
+    }
+
+    it('should collect a click on an iframe-created button rendered in the main document', () => {
+      const iframe = document.createElement('iframe')
+      document.body.appendChild(iframe)
+      try {
+        const button = iframe.contentDocument.createElement('button')
+        button.id = 'compass-button'
+        button.textContent = 'Confirm'
+        expect(button instanceof window.Element).toBeFalse()
+
+        const actions = collectActionForTarget(button, {
+          enablePrivacyForActionName: true
+        })
+
+        expect(actions.length).toBe(1)
+        expect(actions[0].name).toBe('Confirm')
+        expect(actions[0].target.selector).toBe('#compass-button')
+      } finally {
+        iframe.remove()
+      }
+    })
+
+    it('should use a placeholder for a masked action target', () => {
+      const button = document.createElement('button')
+      button.setAttribute('data-gc-privacy', 'mask')
+      button.innerText = 'Customer account 42'
+
+      const actions = collectActionForTarget(button, {
+        enablePrivacyForActionName: true
+      })
+
+      expect(actions.length).toBe(1)
+      expect(actions[0].name).toBe('Masked Element')
+    })
+
+    it('should not collect an action for a hidden target', () => {
+      const button = document.createElement('button')
+      button.setAttribute('data-gc-privacy', 'hidden')
+      button.innerText = 'Customer account 42'
+
+      const actions = collectActionForTarget(button, {
+        enablePrivacyForActionName: true
+      })
+
+      expect(actions.length).toBe(0)
+    })
+
+    it('should preserve the previous action name when privacy is disabled', () => {
+      const button = document.createElement('button')
+      button.setAttribute('data-gc-privacy', 'mask')
+      button.innerText = 'Customer account 42'
+
+      const actions = collectActionForTarget(button, {
+        enablePrivacyForActionName: false
+      })
+
+      expect(actions.length).toBe(1)
+      expect(actions[0].name).toBe('Customer account 42')
+    })
+  })
+
   it('should use the actual shadow DOM target to compute the action name', () => {
     jasmine.clock().install()
     const lifeCycle = new LifeCycle()

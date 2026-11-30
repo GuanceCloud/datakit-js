@@ -7,6 +7,7 @@ import {
 } from '@cloudcare/browser-rum-webgl'
 import {
   ExperimentalFeature,
+  isRequest,
   ResourceType
 } from '@cloudcare/browser-core'
 import type { Router as AngularRouter } from '@angular/router'
@@ -62,6 +63,11 @@ const reactRouterV8 = createReactRouterV8([
   { path: '/', element: null }
 ])
 const webSocketResourceType: ResourceType = ResourceType.WEBSOCKET
+declare const possibleRequest: unknown
+if (isRequest(possibleRequest)) {
+  const request: Request = possibleRequest
+  void request
+}
 const vueRouter = createVueRouter({
   history: createMemoryHistory(),
   routes: [{ path: '/', component: {} }]
@@ -104,6 +110,7 @@ slimRum.init({
   enableExperimentalFeatures: ['track_websockets'],
   plugins: [reactPlugin()]
 })
+slimRum.resetVisitorId()
 
 const boundary: typeof ReactErrorBoundary = ReactErrorBoundary
 const replayWebGLPlugin: WebGLReplayPlugin =

@@ -67,6 +67,26 @@ describe('retrieveInitialDocumentResourceTiming', () => {
     )
   })
 
+  ;[
+    [true, '?campaign=test', ''],
+    [true, '?campaign=test#/orders?tab=open', ''],
+    [false, '?tab=open', '?tab=open'],
+    [false, '?campaign=test#/orders?tab=open', '?campaign=test#/orders?tab=open']
+  ].forEach(([managedHash, suffix, expected]) => {
+    it('preserves the network document path for ' + suffix + ', managed hash=' + managedHash, () => {
+      const path = 'https://example.com/original%3Fdocument'
+      const name = path + suffix
+      Object.defineProperty(document, 'readyState', { configurable: true, value: 'interactive' })
+      performance.getEntriesByType = () => [{ name, toJSON: () => ({ name }) }]
+      const callback = jasmine.createSpy('document')
+      retrieveInitialDocumentResourceTiming({}, callback, managedHash)
+      const entry = callback.calls.mostRecent().args[0]
+      expect(entry.name).toBe(path + expected)
+      expect(entry.toJSON().name).toBe(entry.name)
+      expect(performance.getEntriesByType('navigation')[0].name).toBe(name)
+    })
+  })
+
   it('should wait for DOMContentLoaded when the document is still loading', () => {
     Object.defineProperty(document, 'readyState', {
       configurable: true,

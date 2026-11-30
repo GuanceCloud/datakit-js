@@ -9,7 +9,9 @@ import { setTimeout } from '../helper/timer'
 export var PageExitReason = {
   HIDDEN: 'visibility_hidden',
   UNLOADING: 'before_unload',
+  // Legacy resumable reason retained for existing consumers.
   PAGEHIDE: 'page_hide',
+  PAGE_TERMINATED: 'page_terminated',
   FROZEN: 'page_frozen'
 }
 
@@ -43,11 +45,6 @@ export function createPageExitObservable() {
       { capture: true }
     )
 
-    /**
-     * Safari does not support yet to send a request during:
-     * - a visibility change during doc unload (cf: https://bugs.webkit.org/show_bug.cgi?id=194897)
-     * - a page hide transition (cf: https://bugs.webkit.org/show_bug.cgi?id=188329)
-     */
     var beforeUnloadListener = addEventListener(
       window,
       DOM_EVENT.BEFORE_UNLOAD,
@@ -65,9 +62,22 @@ export function createPageExitObservable() {
       }
     )
 
+    // A late fallback for RUM/Logs data. Entering BFCache is resumable;
+    // RUM refreshes its View before flushing, while Replay skips this boundary.
+    var pageHideListener = addEventListener(
+      window,
+      DOM_EVENT.PAGE_HIDE,
+      function (event) {
+        if (!event.persisted) {
+          observable.notify({ reason: PageExitReason.PAGE_TERMINATED })
+        }
+      }
+    )
+
     return function () {
       visibilityChangeListener.stop()
       beforeUnloadListener.stop()
+      pageHideListener.stop()
     }
   })
 }

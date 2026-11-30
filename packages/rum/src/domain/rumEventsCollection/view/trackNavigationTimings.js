@@ -6,6 +6,10 @@ import {
 } from '@cloudcare/browser-core'
 
 import { getNavigationEntry } from '../../performanceUtils'
+
+var NAVIGATION_TIMING_RETRY_DELAY = 100
+var MAX_NAVIGATION_TIMING_RETRIES = 100
+
 export function trackNavigationTimings(
   configuration,
   callback,
@@ -14,13 +18,38 @@ export function trackNavigationTimings(
   if (getNavigationEntryImpl === undefined) {
     getNavigationEntryImpl = getNavigationEntry
   }
-  return waitAfterLoadEvent(function () {
+  var retryTimeoutId
+  var retries = 0
+  var stopped = false
+  var loadTracking = waitAfterLoadEvent(readNavigationTimings)
+
+  function readNavigationTimings() {
+    if (stopped) {
+      return
+    }
     var entry = getNavigationEntryImpl()
 
     if (!isIncompleteNavigation(entry)) {
+      stopped = true
       callback(processNavigationEntry(entry))
+    } else if (retries < MAX_NAVIGATION_TIMING_RETRIES) {
+      // Some WebViews populate navigation timing after the load callback.
+      // Bound retries so an unavailable timing cannot keep a timer forever.
+      retries += 1
+      retryTimeoutId = setTimeout(
+        readNavigationTimings,
+        NAVIGATION_TIMING_RETRY_DELAY
+      )
     }
-  })
+  }
+
+  return {
+    stop: function () {
+      stopped = true
+      loadTracking.stop()
+      clearTimeout(retryTimeoutId)
+    }
+  }
 }
 
 function processNavigationEntry(entry) {
@@ -47,7 +76,12 @@ function processNavigationEntry(entry) {
 }
 
 function isIncompleteNavigation(entry) {
-  return entry.loadEventEnd <= 0
+  return (
+    !entry ||
+    typeof entry.loadEventEnd !== 'number' ||
+    !isFinite(entry.loadEventEnd) ||
+    entry.loadEventEnd <= 0
+  )
 }
 
 function waitAfterLoadEvent(callback) {

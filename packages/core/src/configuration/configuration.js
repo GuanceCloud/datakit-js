@@ -14,6 +14,13 @@ export var DefaultPrivacyLevel = {
   MASK: 'mask',
   MASK_USER_INPUT: 'mask-user-input'
 }
+export var NodePrivacyLevel = {
+  IGNORE: 'ignore',
+  HIDDEN: 'hidden',
+  ALLOW: DefaultPrivacyLevel.ALLOW,
+  MASK: DefaultPrivacyLevel.MASK,
+  MASK_USER_INPUT: DefaultPrivacyLevel.MASK_USER_INPUT
+}
 export function validateAndBuildConfiguration(initConfiguration) {
   if (
     initConfiguration.sampleRate !== undefined &&
@@ -51,7 +58,7 @@ export function validateAndBuildConfiguration(initConfiguration) {
         ),
       sessionStoreStrategyType:
         selectSessionStoreStrategyType(initConfiguration),
-      isOpenWay: initConfiguration.site && initConfiguration.clientToken,
+      isOpenWay: !!(initConfiguration.site && initConfiguration.clientToken),
       sessionSampleRate: isNullUndefinedDefaultValue(sessionSampleRate, 100),
       service: initConfiguration.service,
       version: initConfiguration.version,

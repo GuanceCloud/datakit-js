@@ -58,12 +58,14 @@ describe('remoteConfiguration', () => {
           applicationId: 'app-id',
           service: 'old-service',
           telemetrySampleRate: 20,
-          trackViewsManually: false
+          trackViewsManually: false,
+          enablePrivacyForActionName: true
         },
         {
           'R.app-id.service': 'new-service',
           'R.app-id.telemetrySampleRate': 40,
           'R.app-id.trackViewsManually': true,
+          'R.app-id.enablePrivacyForActionName': false,
           'R.app-id.sessionSampleRate': 'invalid',
           'R.app-id.unknownField': 'ignored'
         }
@@ -72,7 +74,8 @@ describe('remoteConfiguration', () => {
       applicationId: 'app-id',
       service: 'new-service',
       telemetrySampleRate: 40,
-      trackViewsManually: true
+      trackViewsManually: true,
+      enablePrivacyForActionName: false
     })
   })
 
@@ -121,7 +124,7 @@ describe('remoteConfiguration', () => {
 
     expect(callback).toHaveBeenCalledWith({
       'R.app-id.service': 'browser-sdk'
-    })
+    }, undefined)
   })
 
   it('should return an empty configuration and report fetch errors', () => {
@@ -138,7 +141,7 @@ describe('remoteConfiguration', () => {
 
     FakeXMLHttpRequest.instances[0].dispatchEvent(new Event('error'))
 
-    expect(callback).toHaveBeenCalledWith({})
+    expect(callback).toHaveBeenCalledWith({}, jasmine.objectContaining({ code: 'network_error' }))
     expect(displayErrorSpy).toHaveBeenCalledWith(
       'Error fetching the remote configuration.'
     )
@@ -179,7 +182,54 @@ describe('remoteConfiguration', () => {
         service: 'new-service',
         telemetrySampleRate: 30,
         invalid: { nested: true }
-      }
+      },
+      undefined
     )
+  })
+
+  ;[
+    ['timeout', 'timeout'],
+    ['abort', 'aborted'],
+    ['error', 'network_error']
+  ].forEach(([event, code]) => {
+    it('should settle once on ' + event + ' and ignore late events', () => {
+      const callback = jasmine.createSpy('callback')
+      fetchRemoteConfiguration({ datakitUrl: 'https://example.com', applicationId: 'app-id' }, callback)
+      const xhr = FakeXMLHttpRequest.instances[0]
+      expect(xhr.timeout).toBe(10000)
+      xhr.dispatchEvent(new Event(event))
+      xhr.status = 200
+      xhr.responseText = JSON.stringify({ content: {} })
+      xhr.dispatchEvent(new Event('load'))
+      expect(callback).toHaveBeenCalledOnceWith({}, jasmine.objectContaining({ code }))
+    })
+  })
+
+  ;['broken JSON', 'null', '{}', '{"content":null}', '{"content":[]}', '{"content":true}'].forEach(response => {
+    it('should fall back for an invalid response: ' + response, () => {
+      const callback = jasmine.createSpy('callback')
+      fetchRemoteConfiguration({ datakitUrl: 'https://example.com', applicationId: 'app-id' }, callback)
+      const xhr = FakeXMLHttpRequest.instances[0]
+      xhr.status = 200
+      xhr.responseText = response
+      xhr.dispatchEvent(new Event('load'))
+      expect(callback).toHaveBeenCalledOnceWith({}, jasmine.objectContaining({ code: 'invalid_response' }))
+    })
+  })
+
+  it('should retain the HTTP status without exposing the endpoint', () => {
+    const callback = jasmine.createSpy('callback')
+    fetchRemoteConfiguration({ datakitUrl: 'https://example.com', applicationId: 'app-id' }, callback)
+    const xhr = FakeXMLHttpRequest.instances[0]
+    xhr.status = 503
+    xhr.dispatchEvent(new Event('load'))
+    expect(callback).toHaveBeenCalledOnceWith({}, jasmine.objectContaining({ code: 'http_error', status: 503 }))
+  })
+
+  it('should fall back if the request cannot be constructed', () => {
+    window.XMLHttpRequest = function () { throw new Error('blocked') }
+    const callback = jasmine.createSpy('callback')
+    fetchRemoteConfiguration({}, callback)
+    expect(callback).toHaveBeenCalledOnceWith({}, jasmine.objectContaining({ code: 'request_error' }))
   })
 })

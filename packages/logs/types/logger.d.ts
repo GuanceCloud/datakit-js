@@ -5,10 +5,15 @@ export interface LogsMessage {
   context?: Context
 }
 export declare const StatusType: {
+  readonly ok: 'ok'
   readonly debug: 'debug'
-  readonly error: 'error'
   readonly info: 'info'
+  readonly notice: 'notice'
   readonly warn: 'warn'
+  readonly error: 'error'
+  readonly critical: 'critical'
+  readonly alert: 'alert'
+  readonly emerg: 'emerg'
 }
 export type StatusType = (typeof StatusType)[keyof typeof StatusType]
 export declare const HandlerType: {
@@ -18,6 +23,11 @@ export declare const HandlerType: {
 }
 export type HandlerType = (typeof HandlerType)[keyof typeof HandlerType]
 export declare const STATUSES: StatusType[]
+export interface LoggerConfiguration {
+  handler?: HandlerType | HandlerType[] | undefined
+  level?: StatusType | undefined
+  context?: Context | undefined
+}
 export declare class Logger {
   private handleLogStrategy
   private handlerType
@@ -36,10 +46,15 @@ export declare class Logger {
     status?: StatusType,
     error?: Error
   ): void
+  ok(message: string, messageContext?: object, error?: Error): void
   debug(message: string, messageContext?: object, error?: Error): void
   info(message: string, messageContext?: object, error?: Error): void
+  notice(message: string, messageContext?: object, error?: Error): void
   warn(message: string, messageContext?: object, error?: Error): void
   error(message: string, messageContext?: object, error?: Error): void
+  critical(message: string, messageContext?: object, error?: Error): void
+  alert(message: string, messageContext?: object, error?: Error): void
+  emerg(message: string, messageContext?: object, error?: Error): void
   setContext(context: object): void
   getContext(): Context
   setContextProperty(key: string, value: any): void

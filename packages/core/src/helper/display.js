@@ -10,7 +10,7 @@ export var globalConsole = console
 
 export var originalConsoleMethods = {}
 Object.keys(ConsoleApiName).forEach(function (name) {
-  originalConsoleMethods[name] = globalConsole[name] || noop
+  originalConsoleMethods[name] = globalConsole[name] || globalConsole.log || noop
 })
 
 var PREFIX = 'GUANCE Browser SDK:'

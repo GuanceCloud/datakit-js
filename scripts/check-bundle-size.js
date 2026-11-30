@@ -5,20 +5,65 @@ const { spawnSync } = require('child_process')
 // The full bundle includes DOM/Canvas 2D replay, framework plugin support,
 // forced-session renewal, bridged WebView lifecycle boundaries, and the v3.3.6
 // experimental WebSocket collector, including readable end-View paths, and
-// Shadow DOM-aware action names/selectors, Wujie cross-realm form/Canvas
-// fallbacks, and bounded acknowledged Replay delivery under memory/network
-// pressure.
+// privacy-aware Shadow DOM action names/selectors, Wujie cross-realm
+// form/Canvas fallbacks, bounded acknowledged Replay delivery under
+// memory/network pressure, and stable Visitor ID request headers with
+// origin-safe matching, same-timestamp reset ordering, cross-realm Request
+// preservation, retry-safe native XHR semantics, immediate first-View delivery,
+// native Visitor ID bridge preference with safe Web fallback, and retained
+// exit batches with first-eligible-View delivery.
 // The optional WebGL implementation has its own package and size gate.  Keep
 // this budget close to the measured base artifact, including the atomic full
 // snapshot and ordered retry recovery paths, so it cannot drift back into the
 // main package unnoticed.
-const RUM_BUNDLE_RAW_BYTES_LIMIT = 330000
-const RUM_BUNDLE_GZIP_BYTES_LIMIT = 109500
+// Private Map compatibility and safe public-API construction add 7597 raw /
+// 2291 gzip bytes over bdaf616 (339008 / 112994), including the embedded worker.
+// v3.3.20 CI measures 346989 raw / 115300 gzip with sampled-session View
+// refresh. The following budget also includes synthetics correlation.
+// Synthetics correlation adds 655 raw / 242 gzip bytes over dev dad1b0e
+// (347081 / 115416), whose raw artifact already exceeded the previous budget.
+// Synchronous urgent-flush preparation adds 242 raw / 75 gzip bytes over the
+// timeOrigin-fixed baseline (347748 / 115659); measured: 347990 / 115734.
+// Terminal pagehide fallback and Replay guards add 191 raw / 75 gzip bytes
+// over dev 14d799c (348029 / 115748); measured: 348220 / 115823.
+// One synchronous terminal View refresh adds 33 raw / 18 gzip bytes over
+// dev e9ab5a0; measured: 348253 / 115841.
+// Bounded navigation retries, validated legacy timing and capture-phase Bridge
+// restore add 287 raw / 87 gzip bytes over dev d603b3e (348136 / 115793).
+// Deferring/coalescing Bridge restores and canceling pending tasks adds another
+// 175 raw / 62 gzip bytes; measured: 348598 / 115942.
+// Initialization notifications, exit delivery and cross-window click recognition.
+// Hash-route query isolation, the terminal Worker guard and bounded Replay retries.
+// Replay metadata and initial referrer filtering add 236 raw / 99 gzip bytes.
+// Validated plugin binding and initial document Resource URL filtering.
+// Shared history cleanup and one-shot plugin callback release add 21 raw bytes.
+// Passive Fetch timing correlation, including partially exposed timings and transport fields.
+const RUM_BUNDLE_RAW_BYTES_LIMIT = 357302
+// Initial replay snapshot throttling and visibility-aware retry add 142 gzip bytes (119139 -> 119281).
+// Nested form text masking, XHTML updates and bounded Canvas privacy traversal.
+const RUM_BUNDLE_GZIP_BYTES_LIMIT = 119339
 // Size-sensitive applications can use the slim package, which intentionally
-// omits Session Replay.  Gate it independently so growth in the full feature
-// set never weakens the lightweight distribution's contract.
-const RUM_SLIM_BUNDLE_RAW_BYTES_LIMIT = 164000
-const RUM_SLIM_BUNDLE_GZIP_BYTES_LIMIT = 51000
+// omits Session Replay while retaining shared DOM privacy enforcement for RUM
+// Action names. Gate it independently so growth in the full feature set never
+// weakens the lightweight distribution's contract.
+// v3.3.20 CI measures 174548 raw / 56395 gzip with the same View refresh.
+// Slim correlation adds 629 raw / 200 gzip bytes over dev dad1b0e
+// (174640 / 56526); measured candidate: 175269 / 56726.
+// The same transport boundary adds 260 raw / 73 gzip bytes; measured:
+// 175541 / 56802. Preserve the full exit behavior in the slim build too.
+// Terminal pagehide adds 160 raw / 56 gzip bytes over dev 14d799c;
+// measured: 175740 / 56879.
+// The same terminal View refresh adds 33 raw / 16 gzip bytes;
+// measured: 175773 / 56895.
+// The same fixes add 287 raw / 90 gzip bytes over dev d603b3e
+// (175664 / 56864); measured candidate: 175951 / 56954.
+// Deferred Bridge restores add another 175 raw / 61 gzip bytes;
+// measured: 176126 / 57015.
+// The shared View and transport changes add 99 raw bytes to Slim.
+// Shared View URL policy adds 208 raw / 80 gzip bytes.
+// Slim shares the same Fetch collection and timing fallback.
+const RUM_SLIM_BUNDLE_RAW_BYTES_LIMIT = 184589
+const RUM_SLIM_BUNDLE_GZIP_BYTES_LIMIT = 59982
 // This list mirrors the enumerable API exposed by makeRumPublicApi(),
 // makeSessionReplayPublicApi(), and makePublicApi().  Keep it explicit so a
 // production-only property mangle cannot silently rename a public method.
@@ -63,6 +108,7 @@ const RUM_PUBLIC_API_KEYS = [
   'removeRumGlobalContext',
   'removeUser',
   'removeUserProperty',
+  'resetVisitorId',
   'setForcedSession',
   'setGlobalContext',
   'setGlobalContextProperty',
@@ -110,6 +156,7 @@ const RUM_SLIM_PUBLIC_API_KEYS = [
   'removeRumGlobalContext',
   'removeUser',
   'removeUserProperty',
+  'resetVisitorId',
   'setForcedSession',
   'setGlobalContext',
   'setGlobalContextProperty',
@@ -126,22 +173,28 @@ const RUM_SLIM_PUBLIC_API_KEYS = [
 ]
 const repositoryRoot = path.resolve(__dirname, '..')
 const bundleProfileName = process.argv[3] || 'full'
-const bundleProfile =
-  bundleProfileName === 'slim'
-    ? {
-        label: 'RUM slim bundle',
-        rawBytesLimit: RUM_SLIM_BUNDLE_RAW_BYTES_LIMIT,
-        gzipBytesLimit: RUM_SLIM_BUNDLE_GZIP_BYTES_LIMIT,
-        publicApiKeys: RUM_SLIM_PUBLIC_API_KEYS
-      }
-    : bundleProfileName === 'full'
-      ? {
-          label: 'RUM bundle',
-          rawBytesLimit: RUM_BUNDLE_RAW_BYTES_LIMIT,
-          gzipBytesLimit: RUM_BUNDLE_GZIP_BYTES_LIMIT,
-          publicApiKeys: RUM_PUBLIC_API_KEYS
-        }
-      : fail(`Unknown bundle profile: ${bundleProfileName}`)
+const bundleProfiles = {
+  full: {
+    label: 'RUM bundle',
+    rawBytesLimit: RUM_BUNDLE_RAW_BYTES_LIMIT,
+    gzipBytesLimit: RUM_BUNDLE_GZIP_BYTES_LIMIT,
+    publicApiKeys: RUM_PUBLIC_API_KEYS
+  },
+  dom: {
+    label: 'RUM DOM replay bundle',
+    rawBytesLimit: 330000,
+    gzipBytesLimit: 111092,
+    publicApiKeys: RUM_PUBLIC_API_KEYS
+  },
+  slim: {
+    label: 'RUM slim bundle',
+    rawBytesLimit: RUM_SLIM_BUNDLE_RAW_BYTES_LIMIT,
+    gzipBytesLimit: RUM_SLIM_BUNDLE_GZIP_BYTES_LIMIT,
+    publicApiKeys: RUM_SLIM_PUBLIC_API_KEYS
+  }
+}
+const bundleProfile = bundleProfiles[bundleProfileName]
+if (!bundleProfile) fail(`Unknown bundle profile: ${bundleProfileName}`)
 const bundlePath = process.argv[2]
   ? path.resolve(process.argv[2])
   : path.join(repositoryRoot, 'packages/rum/bundle/dataflux-rum.js')

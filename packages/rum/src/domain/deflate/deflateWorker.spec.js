@@ -81,6 +81,69 @@ describe('deflateWorker', () => {
     expect(getDeflateWorkerStatus()).toBe(DeflateWorkerStatus.Initialized)
   })
 
+  it('should notify all waiting callers after the handshake and notify reused workers immediately', () => {
+    const worker = createWorker()
+    const controller = createDeflateWorkerController()
+    const onReady = jasmine.createSpy('onReady')
+    const onFailure = jasmine.createSpy('onFailure')
+    controller.start({}, 'RUM', onFailure, () => worker, onReady)
+    controller.start({}, 'Replay', onFailure, () => worker, onReady)
+    expect(onReady).not.toHaveBeenCalled()
+    emit(worker, 'message', { data: { type: 'initialized', version: 'test' } })
+    expect(onReady).toHaveBeenCalledTimes(2)
+    controller.start({}, 'RUM', onFailure, () => worker, onReady)
+    expect(onReady).toHaveBeenCalledTimes(3)
+    expect(onFailure).not.toHaveBeenCalled()
+    controller.reset()
+  })
+
+  for (const timeout of [false, true]) {
+    it('reports one Worker failure even when console.error throws, timeout=' + timeout, () => {
+      spyOn(display, 'error').and.throwError('host console failed')
+      const worker = createWorker()
+      const fail = jasmine.createSpy('fail')
+      const ready = jasmine.createSpy('ready')
+      startDeflateWorker({}, 'RUM', fail, () => worker, ready)
+      if (!timeout) emit(worker, 'error', new ErrorEvent('error', { message: 'worker failed' }))
+      jasmine.clock().tick(10000)
+      emit(worker, 'message', { data: { type: 'initialized' } })
+      expect(fail).toHaveBeenCalledOnceWith(timeout ? jasmine.stringMatching(/timed out/) : 'worker failed')
+      expect(worker.terminate).toHaveBeenCalledTimes(1)
+      expect(ready).not.toHaveBeenCalled()
+    })
+  }
+
+  it('should never notify success after a Worker initialization timeout', () => {
+    const worker = createWorker()
+    const controller = createDeflateWorkerController()
+    const onReady = jasmine.createSpy('onReady')
+    const onFailure = jasmine.createSpy('onFailure')
+    controller.start({}, 'RUM', onFailure, () => worker, onReady)
+    jasmine.clock().tick(10000)
+    expect(onFailure).toHaveBeenCalledOnceWith(jasmine.stringMatching(/timed out/))
+    expect(onReady).not.toHaveBeenCalled()
+    controller.reset()
+  })
+
+  it('preserves the construction and handshake error messages for waiting callers', () => {
+    const controller = createDeflateWorkerController()
+    const create = jasmine.createSpy().and.throwError('Worker blocked by CSP')
+    const failed = jasmine.createSpy()
+    controller.start({}, 'RUM', failed, create)
+    controller.start({}, 'RUM', failed, create)
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(failed.calls.allArgs()).toEqual([['Worker blocked by CSP'], ['Worker blocked by CSP']])
+    controller.reset()
+    const worker = createWorker()
+    controller.start({}, 'RUM', failed, () => worker)
+    emit(worker, 'error', new ErrorEvent('error', { message: 'Worker script failed to load' }))
+    expect(failed.calls.mostRecent().args).toEqual(['Worker script failed to load'])
+    controller.reset()
+    controller.start({}, 'RUM', failed, () => worker)
+    emit(worker, 'message', { data: { type: 'errored', error: 'Worker protocol failed' } })
+    expect(failed.calls.mostRecent().args).toEqual(['Worker protocol failed'])
+  })
+
   it('should revoke the inline worker object URL after initialization', () => {
     const worker = createWorker()
     const createObjectUrlSpy = spyOn(URL, 'createObjectURL').and.returnValue(

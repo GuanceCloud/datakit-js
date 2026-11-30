@@ -1,4 +1,6 @@
-import { createCanvasCommandObjectRefRegistry } from './canvasCommandSerializeArgs'
+import { isCanvasPrivate } from './canvasContext'
+import { noop, SDKMap } from '@cloudcare/browser-core'
+import { createCanvasCommandObjectRefRegistry, isSerializedTypedArray } from './canvasCommandSerializeArgs'
 import { createCanvasMutationRecord } from './canvasMutationRecord'
 
 var CANVAS_2D_CAPTURED_METHODS = [
@@ -68,7 +70,8 @@ var CANVAS_2D_CAPTURED_PROPERTIES = [
   'filter'
 ]
 
-var CANVAS_2D_NON_MUTATING_METHODS = {
+// Known API members are handled separately from unknown canvas mutations.
+var knownCanvasMembers = {
   createImageData: true,
   getContextAttributes: true,
   getImageData: true,
@@ -79,13 +82,8 @@ var CANVAS_2D_NON_MUTATING_METHODS = {
   isPointInStroke: true,
   measureText: true
 }
-var CANVAS_2D_CAPTURED_METHOD_NAMES = {}
-var CANVAS_2D_CAPTURED_PROPERTY_NAMES = {}
-CANVAS_2D_CAPTURED_METHODS.forEach(function (methodName) {
-  CANVAS_2D_CAPTURED_METHOD_NAMES[methodName] = true
-})
-CANVAS_2D_CAPTURED_PROPERTIES.forEach(function (propertyName) {
-  CANVAS_2D_CAPTURED_PROPERTY_NAMES[propertyName] = true
+CANVAS_2D_CAPTURED_METHODS.concat(CANVAS_2D_CAPTURED_PROPERTIES).forEach(function (name) {
+  knownCanvasMembers[name] = true
 })
 
 var UNSUPPORTED_REPLAY_OBJECT_NAMES = {
@@ -240,20 +238,6 @@ function getTypedArrayElementApproxBytes(value) {
     return 12
   }
   return 25
-}
-
-function isSerializedTypedArray(value) {
-  return (
-    value instanceof Float32Array ||
-    value instanceof Float64Array ||
-    value instanceof Int32Array ||
-    value instanceof Uint32Array ||
-    value instanceof Uint8Array ||
-    value instanceof Uint16Array ||
-    value instanceof Int16Array ||
-    value instanceof Int8Array ||
-    value instanceof Uint8ClampedArray
-  )
 }
 
 function addTypedArrayApproxBytes(state, value) {
@@ -480,7 +464,8 @@ function isUnsupportedDrawImageSource(value) {
 
 export function createCanvas2DCommandRecorder(options) {
   options = options || {}
-  var emit = options.emit || function () {}
+  var configuration = options.configuration || {}
+  var emit = options.emit || noop
   var now = __BUILD_ENV__REPLAY_DEBUG_ENABLED__
     ? options.now || Date.now
     : Date.now
@@ -514,10 +499,8 @@ export function createCanvas2DCommandRecorder(options) {
   var rejectedContextSet = new WeakSet()
   var patchedPrototypeRecords = []
   var snapshotFallbackPatchTargets = new WeakSet()
-  var pendingCommandsByContext = new Map()
+  var pendingCommandsByContext = new SDKMap()
   var pendingCommandApproxBytes = 0
-  var fallbackModeContexts = new WeakSet()
-  var persistentFallbackModeContexts = new WeakSet()
   var fallbackReasonByContext = new WeakMap()
   var persistentFallbackReasonByContext = new WeakMap()
   var expiredUnpublishedContexts = new WeakSet()
@@ -546,7 +529,7 @@ export function createCanvas2DCommandRecorder(options) {
     (__BUILD_ENV__REPLAY_DEBUG_ENABLED__ && options.objectRefRegistry) ||
     createCanvasCommandObjectRefRegistry()
   var onCommandOverflow = __BUILD_ENV__REPLAY_DEBUG_ENABLED__
-    ? options.onCommandOverflow || function () {}
+    ? options.onCommandOverflow || noop
     : undefined
   var getCanvasId =
     options.getCanvasId ||
@@ -559,11 +542,11 @@ export function createCanvas2DCommandRecorder(options) {
       return '2D'
     }
   var requestSnapshotFallback =
-    options.requestSnapshotFallback || function () {}
+    options.requestSnapshotFallback || noop
   var onContextDiscovered =
-    options.onContextDiscovered || function () {}
+    options.onContextDiscovered || noop
   var onContextMutation =
-    options.onContextMutation || function () {}
+    options.onContextMutation || noop
   var shouldRecordContext =
     options.shouldRecordContext ||
     function () {
@@ -615,8 +598,8 @@ export function createCanvas2DCommandRecorder(options) {
 
   function isSnapshotFallbackContext(context) {
     return (
-      fallbackModeContexts.has(context) ||
-      persistentFallbackModeContexts.has(context)
+      fallbackReasonByContext.has(context) ||
+      persistentFallbackReasonByContext.has(context)
     )
   }
 
@@ -655,7 +638,6 @@ export function createCanvas2DCommandRecorder(options) {
 
   function expireUnpublishedBatch(context) {
     deletePendingBatch(context)
-    persistentFallbackModeContexts.add(context)
     expiredUnpublishedContexts.add(context)
     if (!persistentFallbackReasonByContext.has(context)) {
       persistentFallbackReasonByContext.set(
@@ -916,11 +898,21 @@ export function createCanvas2DCommandRecorder(options) {
     scheduleFlush()
   }
 
+  function discardPrivateCommands(context) {
+    if (!isCanvasPrivate(context.canvas, configuration)) return false
+    // Private draws change the live bitmap. Resume from pixels when allowed.
+    if (!persistentFallbackReasonByContext.has(context) || pendingCommandsByContext.has(context)) {
+      markPersistentSnapshotFallback(context, 'canvas_state_reset')
+    }
+    return true
+  }
+
   function flushPendingContext(context, flushedAt) {
     var batch = pendingCommandsByContext.get(context)
     if (!batch) {
       return
     }
+    if (discardPrivateCommands(context)) return
     if (isSnapshotFallbackContext(context)) {
       if (batch.fallbackDirty && !batch.fallbackSnapshotRequested) {
         requestSnapshotFallback(
@@ -1033,6 +1025,7 @@ export function createCanvas2DCommandRecorder(options) {
     if (!trackedContextSet.has(context)) {
       return false
     }
+    if (discardPrivateCommands(context)) return false
     if (captureGenerationByContext.get(context) !== captureGeneration) {
       captureGenerationByContext.set(context, captureGeneration)
       // reset() accompanies a new replay/full-snapshot canvas baseline, but
@@ -1046,6 +1039,14 @@ export function createCanvas2DCommandRecorder(options) {
       )
     }
     return true
+  }
+
+  function clearContext(context) {
+    trackedContextSet.delete(context)
+    deletePendingBatch(context)
+    expiredUnpublishedContexts.delete(context)
+    fallbackReasonByContext.delete(context)
+    persistentFallbackReasonByContext.delete(context)
   }
 
   function registerTrackedContext(context, restoreFns) {
@@ -1066,13 +1067,7 @@ export function createCanvas2DCommandRecorder(options) {
       trackedContexts.push({
         context: context,
         restore: function () {
-          trackedContextSet.delete(context)
-          deletePendingBatch(context)
-          expiredUnpublishedContexts.delete(context)
-          fallbackModeContexts.delete(context)
-          persistentFallbackModeContexts.delete(context)
-          fallbackReasonByContext.delete(context)
-          persistentFallbackReasonByContext.delete(context)
+          clearContext(context)
           while (restoreFns.length) {
             restoreFns.pop()()
           }
@@ -1095,7 +1090,7 @@ export function createCanvas2DCommandRecorder(options) {
       return false
     }
     if (shouldRecordContext(context) === false) {
-      rejectedContextSet.add(context)
+      rejectContext(context)
       return false
     }
     if (!registerTrackedContext(context, [])) {
@@ -1137,14 +1132,10 @@ export function createCanvas2DCommandRecorder(options) {
     if (!context) {
       return
     }
+    // A hidden region can become visible while the same context stays alive.
+    if (discardPrivateCommands(context)) return
     rejectedContextSet.add(context)
-    trackedContextSet.delete(context)
-    deletePendingBatch(context)
-    expiredUnpublishedContexts.delete(context)
-    fallbackModeContexts.delete(context)
-    persistentFallbackModeContexts.delete(context)
-    fallbackReasonByContext.delete(context)
-    persistentFallbackReasonByContext.delete(context)
+    clearContext(context)
   }
 
   function enableSnapshotFallbackForContext(
@@ -1153,13 +1144,9 @@ export function createCanvas2DCommandRecorder(options) {
     isGlobalOverflow,
     persistent
   ) {
-    var fallbackContexts = persistent
-      ? persistentFallbackModeContexts
-      : fallbackModeContexts
     var fallbackReasons = persistent
       ? persistentFallbackReasonByContext
       : fallbackReasonByContext
-    fallbackContexts.add(context)
     if (!fallbackReasons.has(context)) {
       fallbackReasons.set(
         context,
@@ -1313,6 +1300,41 @@ export function createCanvas2DCommandRecorder(options) {
     }
   }
 
+  function recordMutation(context, name, argsOrValue, setter, alwaysSnapshotFallback) {
+    notifyContextMutation(context)
+    try {
+      if (isSnapshotFallbackContext(context)) {
+        markSnapshotFallbackDirty(context)
+        return false
+      }
+      if (alwaysSnapshotFallback) {
+        enableSnapshotFallbackForContext(
+          context,
+          setter ? 'unsupported_canvas_property' : 'unsupported_canvas_method',
+          false,
+          true
+        )
+        return false
+      }
+    } catch (_) {
+      return false
+    }
+
+    try {
+      var reason = !setter && name === 'drawImage' && isUnsupportedDrawImageSource(argsOrValue[0])
+      if (reason) {
+        enableSnapshotFallbackForContext(context, reason)
+      } else {
+        captureCommand(context, name, setter ? [argsOrValue] : argsOrValue, setter)
+      }
+    } catch (_) {
+      try {
+        enableSnapshotFallbackForContext(context, 'command_serialization_error')
+      } catch (_) {}
+    }
+    return true
+  }
+
   function patchMethodOnTarget(
     target,
     methodName,
@@ -1327,55 +1349,9 @@ export function createCanvas2DCommandRecorder(options) {
       maybeTrackContext(this)
       var shouldCapture = shouldCaptureContext(this)
       var result = originalMethod.apply(this, arguments)
-      if (shouldCapture) {
-        notifyContextMutation(this)
-      }
-      if (shouldCapture && alwaysSnapshotFallback) {
-        try {
-          if (isSnapshotFallbackContext(this)) {
-            markSnapshotFallbackDirty(this)
-          } else {
-            enableSnapshotFallbackForContext(
-              this,
-              'unsupported_canvas_method',
-              false,
-              true
-            )
-          }
-        } catch (_) {}
-        return result
-      }
-      if (shouldCapture && isSnapshotFallbackContext(this)) {
-        try {
-          markSnapshotFallbackDirty(this)
-        } catch (_) {}
-        return result
-      }
-      if (shouldCapture) {
-        try {
-          var drawImageFallbackReason =
-            methodName === 'drawImage'
-              ? isUnsupportedDrawImageSource(arguments[0])
-              : undefined
-          if (drawImageFallbackReason) {
-            enableSnapshotFallbackForContext(
-              this,
-              drawImageFallbackReason
-            )
-          } else {
-            captureCommand(this, methodName, arguments, false)
-          }
-        } catch (_) {
-          try {
-            enableSnapshotFallbackForContext(
-              this,
-              'command_serialization_error'
-            )
-          } catch (_) {}
-        }
-      }
       if (
         shouldCapture &&
+        recordMutation(this, methodName, arguments, false, alwaysSnapshotFallback) &&
         (methodName === 'createLinearGradient' ||
           methodName === 'createRadialGradient' ||
           methodName === 'createConicGradient')
@@ -1423,40 +1399,8 @@ export function createCanvas2DCommandRecorder(options) {
       if (originalDescriptor && originalDescriptor.set) {
         originalDescriptor.set.call(this, value)
       }
-      var shouldCapture = shouldCaptureContext(this)
-      if (shouldCapture) {
-        notifyContextMutation(this)
-        if (alwaysSnapshotFallback) {
-          try {
-            if (isSnapshotFallbackContext(this)) {
-              markSnapshotFallbackDirty(this)
-            } else {
-              enableSnapshotFallbackForContext(
-                this,
-                'unsupported_canvas_property',
-                false,
-                true
-              )
-            }
-          } catch (_) {}
-          return
-        }
-        if (isSnapshotFallbackContext(this)) {
-          try {
-            markSnapshotFallbackDirty(this)
-          } catch (_) {}
-          return
-        }
-        try {
-          captureCommand(this, propertyName, [value], true)
-        } catch (_) {
-          try {
-            enableSnapshotFallbackForContext(
-              this,
-              'command_serialization_error'
-            )
-          } catch (_) {}
-        }
+      if (shouldCaptureContext(this)) {
+        recordMutation(this, propertyName, value, true, alwaysSnapshotFallback)
       }
     }
     try {
@@ -1499,12 +1443,7 @@ export function createCanvas2DCommandRecorder(options) {
       return
     }
     propertyNames.forEach(function (propertyName) {
-      if (
-        propertyName === 'constructor' ||
-        CANVAS_2D_CAPTURED_METHOD_NAMES[propertyName] ||
-        CANVAS_2D_CAPTURED_PROPERTY_NAMES[propertyName] ||
-        CANVAS_2D_NON_MUTATING_METHODS[propertyName]
-      ) {
+      if (propertyName === 'constructor' || knownCanvasMembers[propertyName]) {
         return
       }
       var descriptor
@@ -1545,54 +1484,6 @@ export function createCanvas2DCommandRecorder(options) {
     })
   }
 
-  function patchPrototype(context) {
-    var prototype = Object.getPrototypeOf(context)
-    if (!prototype || prototype === Object.prototype) {
-      return false
-    }
-    var existingRecord = patchedPrototypeRecords.find(function (record) {
-      return record.prototype === prototype
-    })
-    if (existingRecord) {
-      return true
-    }
-    if (
-      patchedPrototypeRecords.length >=
-      MAX_PATCHED_CANVAS_PROTOTYPE_RECORDS
-    ) {
-      return false
-    }
-
-    var restoreFns = []
-    CANVAS_2D_CAPTURED_METHODS.forEach(function (methodName) {
-      if (
-        typeof prototype[methodName] === 'function' &&
-        !patchMethodOnTarget(prototype, methodName, restoreFns)
-      ) {
-        snapshotFallbackPatchTargets.add(prototype)
-      }
-    })
-    CANVAS_2D_CAPTURED_PROPERTIES.forEach(function (propertyName) {
-      if (
-        getPropertyDescriptor(prototype, propertyName) &&
-        !patchPropertyOnTarget(prototype, propertyName, restoreFns)
-      ) {
-        snapshotFallbackPatchTargets.add(prototype)
-      }
-    })
-    patchUnknownMutationsOnTarget(prototype, restoreFns)
-
-    patchedPrototypeRecords.push({
-      prototype: prototype,
-      restore: function () {
-        while (restoreFns.length) {
-          restoreFns.pop()()
-        }
-      }
-    })
-    return true
-  }
-
   function patchSharedPrototype(prototype) {
     if (!prototype || prototype === Object.prototype) {
       return false
@@ -1611,23 +1502,7 @@ export function createCanvas2DCommandRecorder(options) {
     }
 
     var restoreFns = []
-    CANVAS_2D_CAPTURED_METHODS.forEach(function (methodName) {
-      if (
-        typeof prototype[methodName] === 'function' &&
-        !patchMethodOnTarget(prototype, methodName, restoreFns)
-      ) {
-        snapshotFallbackPatchTargets.add(prototype)
-      }
-    })
-    CANVAS_2D_CAPTURED_PROPERTIES.forEach(function (propertyName) {
-      if (
-        getPropertyDescriptor(prototype, propertyName) &&
-        !patchPropertyOnTarget(prototype, propertyName, restoreFns)
-      ) {
-        snapshotFallbackPatchTargets.add(prototype)
-      }
-    })
-    patchUnknownMutationsOnTarget(prototype, restoreFns)
+    patchContextTarget(prototype, restoreFns, true)
 
     patchedPrototypeRecords.push({
       prototype: prototype,
@@ -1640,44 +1515,47 @@ export function createCanvas2DCommandRecorder(options) {
     return true
   }
 
-  function patchContextInstance(context, restoreFns) {
+  function patchContextTarget(target, restoreFns, isPrototype) {
     CANVAS_2D_CAPTURED_METHODS.forEach(function (methodName) {
       if (
-        typeof context[methodName] === 'function' &&
-        !patchMethodOnTarget(context, methodName, restoreFns)
+        typeof target[methodName] === 'function' &&
+        !patchMethodOnTarget(target, methodName, restoreFns)
       ) {
-        snapshotFallbackPatchTargets.add(context)
+        snapshotFallbackPatchTargets.add(target)
       }
     })
 
     CANVAS_2D_CAPTURED_PROPERTIES.forEach(function (propertyName) {
-      if (!patchPropertyOnTarget(context, propertyName, restoreFns)) {
-        snapshotFallbackPatchTargets.add(context)
+      if (
+        (!isPrototype || getPropertyDescriptor(target, propertyName)) &&
+        !patchPropertyOnTarget(target, propertyName, restoreFns)
+      ) {
+        snapshotFallbackPatchTargets.add(target)
       }
     })
-    patchUnknownMutationsOnTarget(context, restoreFns)
+    patchUnknownMutationsOnTarget(target, restoreFns)
   }
 
   function patchContext(context) {
     if (stopped || !context || trackedContextSet.has(context)) {
-      return function () {}
+      return noop
     }
 
     var restoreFns = []
     var prototype = Object.getPrototypeOf(context)
     if (prototype && prototype !== Object.prototype) {
-      if (!patchPrototype(context)) {
-        return function () {}
+      if (!patchSharedPrototype(prototype)) {
+        return noop
       }
     } else {
-      patchContextInstance(context, restoreFns)
+      patchContextTarget(context, restoreFns, false)
     }
 
     if (!registerTrackedContext(context, restoreFns)) {
       while (restoreFns.length) {
         restoreFns.pop()()
       }
-      return function () {}
+      return noop
     }
     if (
       snapshotFallbackPatchTargets.has(context) ||
@@ -1692,13 +1570,7 @@ export function createCanvas2DCommandRecorder(options) {
     }
 
     return function () {
-      trackedContextSet.delete(context)
-      deletePendingBatch(context)
-      expiredUnpublishedContexts.delete(context)
-      fallbackModeContexts.delete(context)
-      persistentFallbackModeContexts.delete(context)
-      fallbackReasonByContext.delete(context)
-      persistentFallbackReasonByContext.delete(context)
+      clearContext(context)
       var trackedIndex = trackedContexts.findIndex(function (tracked) {
         return tracked.context === context
       })
@@ -1715,8 +1587,6 @@ export function createCanvas2DCommandRecorder(options) {
       scheduledFlushId = undefined
     }
     clearPendingBatches()
-    fallbackModeContexts = new WeakSet()
-    persistentFallbackModeContexts = new WeakSet()
     fallbackReasonByContext = new WeakMap()
     persistentFallbackReasonByContext = new WeakMap()
     expiredUnpublishedContexts = new WeakSet()
@@ -1734,17 +1604,20 @@ export function createCanvas2DCommandRecorder(options) {
     objectRefRegistry.reset()
   }
 
-  function pause() {
-    paused = true
+  function resetPendingCapture() {
     if (scheduledFlushId !== undefined) {
       cancelAnimationFrameImpl(scheduledFlushId)
       scheduledFlushId = undefined
     }
     clearPendingBatches()
-    fallbackModeContexts = new WeakSet()
     fallbackReasonByContext = new WeakMap()
     rejectedContextSet = new WeakSet()
     objectRefRegistry.reset()
+  }
+
+  function pause() {
+    paused = true
+    resetPendingCapture()
   }
 
   function resume() {
@@ -1753,15 +1626,7 @@ export function createCanvas2DCommandRecorder(options) {
 
   function reset() {
     captureGeneration += 1
-    if (scheduledFlushId !== undefined) {
-      cancelAnimationFrameImpl(scheduledFlushId)
-      scheduledFlushId = undefined
-    }
-    clearPendingBatches()
-    fallbackModeContexts = new WeakSet()
-    fallbackReasonByContext = new WeakMap()
-    rejectedContextSet = new WeakSet()
-    objectRefRegistry.reset()
+    resetPendingCapture()
   }
 
   function forceSnapshotFallback(context, reason) {
@@ -1785,7 +1650,6 @@ export function createCanvas2DCommandRecorder(options) {
       return
     }
     expiredUnpublishedContexts.delete(context)
-    persistentFallbackModeContexts.add(context)
     if (!persistentFallbackReasonByContext.has(context)) {
       persistentFallbackReasonByContext.set(
         context,

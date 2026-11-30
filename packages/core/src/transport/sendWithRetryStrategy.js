@@ -1,17 +1,15 @@
+import { addEventListener } from '../browser/addEventListener'
 import { clocksNow, ONE_SECOND } from '../helper/tools'
 import { ONE_MEBI_BYTE, ONE_KIBI_BYTE } from '../helper/byteUtils'
 import { ErrorSource } from '../helper/errorTools'
+import { callMonitored } from '../helper/monitor'
 import { clearTimeout, setTimeout } from '../helper/timer'
 export var MAX_ONGOING_BYTES_COUNT = 80 * ONE_KIBI_BYTE
 export var MAX_ONGOING_REQUESTS = 32
 export var MAX_QUEUE_BYTES_COUNT = 20 * ONE_MEBI_BYTE
 export var MAX_BACKOFF_TIME = 256 * ONE_SECOND
 export var INITIAL_BACKOFF_TIME = ONE_SECOND
-// Browsers can report a transient fetch/XHR network failure with status 0
-// while navigator.onLine is still true (for example during a network handoff).
-// Keep this retry path bounded so permanent CORS/TLS failures do not retain
-// payloads forever.
-export var ONLINE_NETWORK_ERROR_MAX_RETRIES = 3
+var ONLINE_NETWORK_ERROR_MAX_RETRIES = 3
 // Ordered payloads intentionally allow only one in-flight request. Without a
 // watchdog, a fetch/XHR that never settles blocks the complete ordered stream
 // and lets its retry queue grow until the 20 MiB cap is reached.
@@ -23,142 +21,125 @@ var TransportStatus = {
   DOWN: 2
 }
 
-var RetryReason = {
-  AFTER_SUCCESS: 0,
-  AFTER_RESUME: 1
-}
-
 export function sendWithRetryStrategy(
   payload,
   state,
   sendStrategy,
   endpointUrl,
-  reportError
+  reportError,
+  urgent
 ) {
   if (!isPayloadValid(payload)) {
-    state.$rPayloadSequenceByPayload.delete(payload)
+    state.$rPendingPayloads.delete(payload)
     return
   }
-  if (!state.$rPayloadSequenceByPayload.has(payload)) {
-    state.$rPayloadSequenceByPayload.set(
-      payload,
-      state.$rNextPayloadSequence
-    )
-    state.$rNextPayloadSequence += 1
-  }
-  if (
-    state.transportStatus === TransportStatus.UP &&
-    state.queuedPayloads.size() === 0 &&
-    state.bandwidthMonitor.canHandle(payload)
-  ) {
-    send(payload, state, sendStrategy, {
-      $rGeneration: state.$rRetryGeneration,
-      onSuccess: function () {
-        return retryQueuedPayloads(
-          RetryReason.AFTER_SUCCESS,
-          state,
-          sendStrategy,
-          endpointUrl,
-          reportError
-        )
-      },
-      onFailure: function () {
-        var queued = enqueueAfterPruningInvalidPayloads(
-          payload,
-          state,
-          !!payload.$rEnforceOrder,
-          sendStrategy,
-          endpointUrl,
-          reportError
-        )
-        if (!queued) {
-          state.$rPayloadSequenceByPayload.delete(payload)
-          notifyPermanentDrop(payload, 'queue_full')
-          resumeAfterInvalidPayloadsPruned(
-            !isPayloadValid(payload) && pruneInvalidPayloads(state),
-            state,
-            sendStrategy,
-            endpointUrl,
-            reportError
-          )
-        }
-        scheduleRetry(state, sendStrategy, endpointUrl, reportError)
-      }
-    })
+  // Exit submissions must not wait for ordinary backoff or bandwidth. Ordered
+  // streams retain their existing queue; all responses share the retry logic.
+  var urgentUnordered = urgent && !state.$rOnlineListener && state.$rDraining !== 'exit' &&
+    !state.queuedPayloads.$rOfflineCount &&
+    !payload.$rEnforceOrder && !state.bandwidthMonitor.ongoingOrderedRequestCount
+  var canSend = !state.$rDraining && state.transportStatus === TransportStatus.UP &&
+    !state.queuedPayloads.size() && state.bandwidthMonitor.canHandle(payload)
+  if (navigator.onLine !== false && (urgentUnordered || canSend)) {
+    state.$rPendingPayloads.add(payload)
+    dispatch(payload, state, sendStrategy, endpointUrl, reportError)
   } else {
-    if (
-      !enqueueAfterPruningInvalidPayloads(
-        payload,
-        state,
-        false,
-        sendStrategy,
-        endpointUrl,
-        reportError
-      )
-    ) {
-      state.$rPayloadSequenceByPayload.delete(payload)
-      notifyPermanentDrop(payload, 'queue_full')
-      resumeAfterInvalidPayloadsPruned(
-        !isPayloadValid(payload) && pruneInvalidPayloads(state),
-        state,
-        sendStrategy,
-        endpointUrl,
-        reportError
-      )
-      return
-    }
-    // A retry timer can legitimately drain only stale generation-bound
-    // payloads and leave the transport DOWN with no timer. A later valid
-    // payload must restart recovery instead of remaining queued forever.
-    scheduleRetry(state, sendStrategy, endpointUrl, reportError)
+    queuePayload(payload, state, sendStrategy, endpointUrl, reportError)
   }
 }
 
+function dispatch(payload, state, sendStrategy, endpointUrl, reportError) {
+  send(payload, state, sendStrategy, {
+    onSuccess: function () {
+      flushQueuedPayloads(state, sendStrategy, endpointUrl, reportError, true)
+    },
+    onFailure: function () {
+      if (payload.$rEnforceOrder) {
+        // The sole in-flight ordered head already owns these bytes. A retry
+        // returns that same payload ahead of any tail admitted in the meantime.
+        state.queuedPayloads.enqueueFirst(payload)
+        scheduleRetry(state, sendStrategy, endpointUrl, reportError)
+      } else {
+        queuePayload(payload, state, sendStrategy, endpointUrl, reportError)
+      }
+    }
+  })
+}
+
+export function canResumeOfflineQueue(state) {
+  return state.$rOnlineListener && navigator.onLine !== false && state.transportStatus === TransportStatus.UP
+}
+
+function queuePayload(payload, state, sendStrategy, endpointUrl, reportError) {
+  state.$rPendingPayloads.add(payload)
+  // Reserve the waking arrival behind the offline prefix before dispatch can
+  // reenter. Recheck the normal watermark if draining could not make room.
+  if (canResumeOfflineQueue(state) && !state.$rDraining &&
+      state.queuedPayloads.isFull()) {
+    state.queuedPayloads.enqueue(payload, true)
+    scheduleRetry(state, sendStrategy, endpointUrl, reportError)
+    if (!state.queuedPayloads.removeOverflowTail(payload)) return
+  }
+  if (!enqueueAfterPruningInvalidPayloads(payload, state, sendStrategy, endpointUrl, reportError)) {
+    state.$rPendingPayloads.delete(payload)
+    notifyPermanentDrop(payload, 'queue_full')
+    resumeAfterInvalidPayloadsPruned(
+      !isPayloadValid(payload) && pruneInvalidPayloads(state), state, sendStrategy, endpointUrl, reportError
+    )
+  }
+  scheduleRetry(state, sendStrategy, endpointUrl, reportError)
+}
+
 function scheduleRetry(state, sendStrategy, endpointUrl, reportError) {
-  if (
-    state.transportStatus !== TransportStatus.DOWN ||
-    state.$rRetryTimeoutId !== undefined ||
-    state.queuedPayloads.size() === 0
-  ) {
+  if (!state.queuedPayloads.size() || state.$rRetryTimeoutId !== undefined) return
+  if (navigator.onLine === false) {
+    if (!state.$rOnlineListener) {
+      state.$rOnlineListener = addEventListener(window, 'online', function () {
+        scheduleRetry(state, sendStrategy, endpointUrl, reportError)
+      })
+    }
     return
   }
-  var retryGeneration = state.$rRetryGeneration
-  state.$rRetryTimeoutId = setTimeout(function () {
-    state.$rRetryTimeoutId = undefined
-    if (
-      retryGeneration !== state.$rRetryGeneration ||
-      state.transportStatus !== TransportStatus.DOWN ||
-      state.queuedPayloads.size() === 0
-    ) {
+  // A new arrival can observe connectivity before (or instead of) the event.
+  if (state.$rOnlineListener) {
+    cancelRetry(state)
+    if (state.transportStatus === TransportStatus.UP) {
+      flushQueuedPayloads(state, sendStrategy, endpointUrl, reportError)
       return
     }
-    var payload
-    while (state.queuedPayloads.size() > 0) {
-      payload = state.queuedPayloads.first()
-      if (isPayloadValid(payload)) {
-        break
-      }
-      state.queuedPayloads.dequeue()
-      state.$rPayloadSequenceByPayload.delete(payload)
-      payload = undefined
+  }
+  if (state.transportStatus !== TransportStatus.DOWN) return
+  state.$rRetryTimeoutId = setTimeout(function () {
+    state.$rRetryTimeoutId = undefined
+    if (navigator.onLine === false) {
+      scheduleRetry(state, sendStrategy, endpointUrl, reportError)
+      return
     }
+    if (state.transportStatus === TransportStatus.UP) {
+      flushQueuedPayloads(state, sendStrategy, endpointUrl, reportError)
+      return
+    }
+    if (state.transportStatus !== TransportStatus.DOWN || !state.queuedPayloads.size()) {
+      return
+    }
+    var payload = firstValidPayload(state)
     if (!payload) {
       return
     }
+    // The queue retains this head until its response. New arrivals must
+    // wait for that response before another backoff timer can start.
+    state.transportStatus = TransportStatus.FAILURE_DETECTED
     send(payload, state, sendStrategy, {
-      $rGeneration: retryGeneration,
       $rPayloadRetainedInQueue: true,
       onSuccess: function () {
-        state.queuedPayloads.dequeue()
+        // A permanent rejection may already have pruned this payload and
+        // its dependents. Do not remove the next valid generation's head.
+        if (state.queuedPayloads.first() === payload) {
+          state.queuedPayloads.dequeue()
+        }
 
         state.currentBackoffTime = INITIAL_BACKOFF_TIME
-        retryQueuedPayloads(
-          RetryReason.AFTER_RESUME,
-          state,
-          sendStrategy,
-          endpointUrl,
-          reportError
-        )
+        flushQueuedPayloads(state, sendStrategy, endpointUrl, reportError)
       },
       onFailure: function () {
         state.currentBackoffTime = Math.min(
@@ -177,29 +158,19 @@ function send(payload, state, sendStrategy, responseData) {
   var onFailure = responseData.onFailure
   var ongoingRequest = {
     payload: payload,
-    $rActive: true,
     $rPayloadRetainedInQueue:
       responseData.$rPayloadRetainedInQueue
   }
-  var responseHandled = false
   state.$rOngoingRequests.add(ongoingRequest)
   state.bandwidthMonitor.add(payload)
   function handleResponse(response) {
-    if (responseHandled || ongoingRequest.$rRetired) {
+    if (!state.$rOngoingRequests.delete(ongoingRequest)) {
       return
     }
-    responseHandled = true
     clearOngoingRequestWatchdog(ongoingRequest)
-    state.$rOngoingRequests.delete(ongoingRequest)
-    if (ongoingRequest.$rActive) {
-      ongoingRequest.$rActive = false
-      state.bandwidthMonitor.remove(payload)
-    }
-    if (responseData.$rGeneration !== state.$rRetryGeneration) {
-      return
-    }
+    state.bandwidthMonitor.remove(payload)
     if (!shouldRetryRequest(response, state, payload)) {
-      state.$rPayloadSequenceByPayload.delete(payload)
+      state.$rPendingPayloads.delete(payload)
       var permanentDropReason = getPermanentDropReason(
         response,
         state,
@@ -219,21 +190,13 @@ function send(payload, state, sendStrategy, responseData) {
         state.bandwidthMonitor.ongoingRequestCount > 0
           ? TransportStatus.FAILURE_DETECTED
           : TransportStatus.DOWN
-      var previousRetry = payload.retry
-      payload.retry = {
-        count: previousRetry ? previousRetry.count + 1 : 1,
-        lastFailureStatus: response.status
+      var retry = payload.retry || { count: 0 }
+      retry.count++
+      retry.lastFailureStatus = response.status
+      if (response.status === 0 && navigator.onLine !== false) {
+        retry.$rOnlineNetworkErrorCount = (retry.$rOnlineNetworkErrorCount || 0) + 1
       }
-      if (
-        response.status === 0 &&
-        navigator.onLine &&
-        !response.$rForceRetry
-      ) {
-        payload.retry.$rOnlineNetworkErrorCount =
-          (previousRetry
-            ? previousRetry.$rOnlineNetworkErrorCount || 0
-            : 0) + 1
-      }
+      payload.retry = retry
       onFailure()
     }
   }
@@ -241,24 +204,21 @@ function send(payload, state, sendStrategy, responseData) {
     ongoingRequest.$rAbort = sendStrategy(payload, handleResponse)
     if (
       payload.$rEnforceOrder &&
-      !responseHandled &&
-      !ongoingRequest.$rRetired
+      state.$rOngoingRequests.has(ongoingRequest)
     ) {
       ongoingRequest.$rWatchdogTimeoutId = setTimeout(function () {
         ongoingRequest.$rWatchdogTimeoutId = undefined
-        if (responseHandled || ongoingRequest.$rRetired) {
+        if (!state.$rOngoingRequests.has(ongoingRequest)) {
           return
         }
         var abort = ongoingRequest.$rAbort
-        // Settle the retry state before aborting. XHR abort can dispatch a
-        // synchronous loadend with status 0, which must not turn this timeout
-        // into a permanent online http_0 rejection.
-        handleResponse({ status: 0, $rForceRetry: true })
+        // Settle before abort: XHR can dispatch loadend synchronously.
+        handleResponse({ status: 0 })
         abortOngoingRequest(abort)
       }, ORDERED_REQUEST_TIMEOUT)
     }
   } catch (e) {
-    handleResponse({ status: 0, $rForceRetry: true })
+    handleResponse({ status: 0 })
   }
 }
 
@@ -280,89 +240,71 @@ function abortOngoingRequest(abort) {
   }
 }
 
-function retryQueuedPayloads(
-  reason,
-  state,
-  sendStrategy,
-  endpointUrl,
-  reportError
-) {
-  if (
-    reason === RetryReason.AFTER_SUCCESS &&
-    state.queuedPayloads.isFull() &&
-    !state.queueFullReported
-  ) {
-    reportError({
-      message:
-        'Reached max ' +
-        endpointUrl +
-        ' events size queued for upload: ' +
-        MAX_QUEUE_BYTES_COUNT / ONE_MEBI_BYTE +
-        'MiB',
-      source: ErrorSource.AGENT,
-      startClocks: clocksNow()
-    })
-    state.queueFullReported = true
+export function flushQueuedPayloads(state, sendStrategy, endpointUrl, reportError, afterSuccess) {
+  if (state.$rDraining) return
+  // A retry keeps its head until its own response; concurrent exits must wait.
+  var retryInProgress = false
+  state.$rOngoingRequests.forEach(function (request) {
+    if (request.$rPayloadRetainedInQueue) retryInProgress = true
+  })
+  if (retryInProgress) return
+  // Keep the unread suffix in this FIFO while host code runs.
+  state.$rDraining = 'regular'
+  try {
+    if (afterSuccess && state.queuedPayloads.isFull() && !state.queueFullReported) {
+      state.queueFullReported = true
+      callMonitored(reportError, undefined, [{
+        message: 'Reached max ' + endpointUrl.split(/[?#]/, 1)[0] + ' events size queued for upload: ' +
+          MAX_QUEUE_BYTES_COUNT / ONE_MEBI_BYTE + 'MiB',
+        source: ErrorSource.AGENT,
+        startClocks: clocksNow()
+      }])
+    }
+    var head
+    while (state.transportStatus === TransportStatus.UP && (head = firstValidPayload(state))) {
+      if (navigator.onLine === false) {
+        scheduleRetry(state, sendStrategy, endpointUrl, reportError)
+        break
+      }
+      if (!state.bandwidthMonitor.canHandle(head)) break
+      state.queuedPayloads.dequeue()
+      dispatch(head, state, sendStrategy, endpointUrl, reportError)
+    }
+  } finally {
+    state.$rDraining = false
   }
-  var previousQueue = state.queuedPayloads
-  state.queuedPayloads = newPayloadQueue()
-  while (previousQueue.size() > 0) {
-    sendWithRetryStrategy(
-      previousQueue.dequeue(),
-      state,
-      sendStrategy,
-      endpointUrl,
-      reportError
-    )
-  }
+}
+
+function retryLimitReached(state, payload) {
+  return state.retryMaxSize > -1 && payload.retry && payload.retry.count > state.retryMaxSize
 }
 
 function shouldRetryRequest(response, state, payload) {
-  if (
-    state.retryMaxSize > -1 &&
-    payload.retry &&
-    payload.retry.count > state.retryMaxSize
-  )
-    return false
-  if (response.$rForceRetry) {
-    return true
-  }
-  if (response.type === 'opaque') {
-    return false
-  }
+  if (retryLimitReached(state, payload) || response.type === 'opaque') return false
+  if (response.status === 429) return true
+  // Once exit owns this batch, an ambiguous failure may follow an actual append.
+  if (state.$rIsExitPayload && state.$rIsExitPayload(payload)) return false
   if (response.status === 0) {
-    return (
-      !navigator.onLine ||
-      !payload.retry ||
-      (payload.retry.$rOnlineNetworkErrorCount || 0) <
-        ONLINE_NETWORK_ERROR_MAX_RETRIES
-    )
+    return navigator.onLine === false || !payload.retry ||
+      (payload.retry.$rOnlineNetworkErrorCount || 0) < ONLINE_NETWORK_ERROR_MAX_RETRIES
   }
-  return (
-    response.status === 408 ||
-    response.status === 429 ||
-    response.status >= 500
-  )
+  return response.status === 408 || response.status >= 500
 }
 
 function getPermanentDropReason(response, state, payload) {
-  if (
-    state.retryMaxSize > -1 &&
-    payload.retry &&
-    payload.retry.count > state.retryMaxSize
-  ) {
-    return 'retry_exhausted'
-  }
   if (
     response.type === 'opaque' ||
     (response.status >= 200 && response.status < 300)
   ) {
     return
   }
+  if (retryLimitReached(state, payload)) {
+    return 'retry_exhausted'
+  }
   return 'http_' + response.status
 }
 
-function notifyPermanentDrop(payload, reason) {
+export function notifyPermanentDrop(payload, reason) {
   if (
     !payload ||
     payload.$rPermanentDropNotified ||
@@ -379,7 +321,7 @@ function notifyPermanentDrop(payload, reason) {
   }
 }
 
-function isPayloadValid(payload) {
+export function isPayloadValid(payload) {
   if (!payload || typeof payload.$rIsValid !== 'function') {
     return true
   }
@@ -393,17 +335,13 @@ function isPayloadValid(payload) {
 function enqueueAfterPruningInvalidPayloads(
   payload,
   state,
-  enqueueFirst,
   sendStrategy,
   endpointUrl,
   reportError
 ) {
-  var enqueue = enqueueFirst ? 'enqueueFirst' : 'enqueue'
-  if (state.queuedPayloads[enqueue](payload)) {
-    return true
-  }
+  if (state.queuedPayloads.enqueue(payload)) return true
   var invalidPayloadPruned = pruneInvalidPayloads(state)
-  var queued = state.queuedPayloads[enqueue](payload)
+  var queued = state.queuedPayloads.enqueue(payload)
   resumeAfterInvalidPayloadsPruned(
     invalidPayloadPruned,
     state,
@@ -418,36 +356,49 @@ function pruneInvalidPayloads(state) {
   var invalidPayloadPruned = false
   var queuedPayloads = state.queuedPayloads
   var validQueuedPayloads = []
+  var offlineCount = 0
   while (queuedPayloads.size() > 0) {
+    var wasOffline = queuedPayloads.$rOfflineCount
     var queuedPayload = queuedPayloads.dequeue()
     if (isPayloadValid(queuedPayload)) {
       // Preserve the complete valid queue, including its permitted one-item
       // overshoot. Re-applying admission while compacting could silently drop
       // a valid tail after an ordered head crossed the byte watermark.
       validQueuedPayloads.push(queuedPayload)
+      if (wasOffline) offlineCount++
     } else {
       invalidPayloadPruned = true
-      state.$rPayloadSequenceByPayload.delete(queuedPayload)
+      state.$rPendingPayloads.delete(queuedPayload)
     }
   }
-  state.queuedPayloads = newPayloadQueue(validQueuedPayloads)
+  state.queuedPayloads = newPayloadQueue(validQueuedPayloads, offlineCount)
 
   state.$rOngoingRequests.forEach(function (ongoingRequest) {
     if (isPayloadValid(ongoingRequest.payload)) {
       return
     }
+    if (!state.$rOngoingRequests.delete(ongoingRequest)) return
     invalidPayloadPruned = true
-    ongoingRequest.$rRetired = true
     clearOngoingRequestWatchdog(ongoingRequest)
-    state.$rOngoingRequests.delete(ongoingRequest)
-    if (ongoingRequest.$rActive) {
-      ongoingRequest.$rActive = false
-      state.bandwidthMonitor.remove(ongoingRequest.payload)
-    }
-    state.$rPayloadSequenceByPayload.delete(ongoingRequest.payload)
+    state.bandwidthMonitor.remove(ongoingRequest.payload)
+    state.$rPendingPayloads.delete(ongoingRequest.payload)
     abortOngoingRequest(ongoingRequest.$rAbort)
   })
   return invalidPayloadPruned
+}
+
+function cancelRetry(state) {
+  if (state.$rRetryTimeoutId !== undefined) {
+    clearTimeout(state.$rRetryTimeoutId)
+    state.$rRetryTimeoutId = undefined
+  }
+  if (state.$rOnlineListener) {
+    // Include the waking batch, but leave later online arrivals outside the FIFO prefix.
+    state.queuedPayloads.$rOfflineCount = state.queuedPayloads.size()
+    const listener = state.$rOnlineListener
+    state.$rOnlineListener = undefined
+    try { listener.stop() } catch (_) { /* A host override may reject cleanup. */ }
+  }
 }
 
 function resumeAfterInvalidPayloadsPruned(
@@ -463,22 +414,13 @@ function resumeAfterInvalidPayloadsPruned(
   ) {
     return
   }
-  if (state.$rRetryTimeoutId !== undefined) {
-    clearTimeout(state.$rRetryTimeoutId)
-    state.$rRetryTimeoutId = undefined
-  }
+  cancelRetry(state)
   state.transportStatus = TransportStatus.UP
   state.currentBackoffTime = INITIAL_BACKOFF_TIME
-  retryQueuedPayloads(
-    RetryReason.AFTER_SUCCESS,
-    state,
-    sendStrategy,
-    endpointUrl,
-    reportError
-  )
+  flushQueuedPayloads(state, sendStrategy, endpointUrl, reportError, true)
 }
 
-export function newRetryState(retryMaxSize) {
+export function newRetryState(retryMaxSize, isExitPayload) {
   return {
     transportStatus: TransportStatus.UP,
     currentBackoffTime: INITIAL_BACKOFF_TIME,
@@ -486,60 +428,60 @@ export function newRetryState(retryMaxSize) {
     queuedPayloads: newPayloadQueue(),
     queueFullReported: false,
     retryMaxSize: retryMaxSize,
-    $rRetryGeneration: 0,
+    $rIsExitPayload: isExitPayload,
+    $rDraining: false,
     $rRetryTimeoutId: undefined,
+    $rOnlineListener: undefined,
     $rOngoingRequests: new Set(),
-    $rPayloadSequenceByPayload: new Map(),
-    $rNextPayloadSequence: 0
+    $rPendingPayloads: new Set()
   }
 }
 
-export function drainQueuedPayloads(state) {
-  if (state.$rRetryTimeoutId !== undefined) {
-    clearTimeout(state.$rRetryTimeoutId)
-    state.$rRetryTimeoutId = undefined
+// Transfer only queued payloads accepted by the exit transport. In-flight
+// requests keep their callbacks, watchdog and bandwidth reservation: aborting
+// them before a replacement is possible can truncate the HTTP request body.
+export function drainQueuedPayloads(state, trySend, sendStrategy, endpointUrl, reportError, currentPayload) {
+  if (state.$rDraining || state.$rOngoingRequests.size) {
+    if (currentPayload) queuePayload(currentPayload, state, sendStrategy, endpointUrl, reportError)
+    return
   }
-  var queuedPayloads = state.queuedPayloads
-  state.queuedPayloads = newPayloadQueue()
-  var payloads = []
-  var drainedPayloads = new Set()
-  function appendPayload(payload) {
-    if (!isPayloadValid(payload)) {
-      state.$rPayloadSequenceByPayload.delete(payload)
-      return
+  const waking = canResumeOfflineQueue(state)
+  state.$rDraining = 'exit'
+  var sent = false
+  try {
+    if (currentPayload) {
+      // Claim the FIFO position before invoking host code. The outer drain
+      // reconciles an over-cap reservation before regular transport takes over.
+      state.$rPendingPayloads.add(currentPayload)
+      state.queuedPayloads.enqueue(currentPayload, true)
     }
-    if (!drainedPayloads.has(payload)) {
-      drainedPayloads.add(payload)
-      payloads.push(payload)
+    if (waking) cancelRetry(state)
+    var payload
+    while ((payload = firstValidPayload(state))) {
+      if (!trySend(payload)) break
+      sent = true
+      if (state.queuedPayloads.first() === payload) state.queuedPayloads.dequeue()
+      state.$rPendingPayloads.delete(payload)
     }
+    if (!waking && currentPayload && state.queuedPayloads.removeOverflowTail(currentPayload)) {
+      queuePayload(currentPayload, state, sendStrategy, endpointUrl, reportError)
+    }
+  } finally {
+    state.$rDraining = false
   }
-  state.$rRetryGeneration += 1
-  state.$rOngoingRequests.forEach(function (ongoingRequest) {
-    appendPayload(ongoingRequest.payload)
-    ongoingRequest.$rRetired = true
-    clearOngoingRequestWatchdog(ongoingRequest)
-    if (ongoingRequest.$rActive) {
-      ongoingRequest.$rActive = false
-      state.bandwidthMonitor.remove(ongoingRequest.payload)
-      abortOngoingRequest(ongoingRequest.$rAbort)
-    }
-  })
-  state.$rOngoingRequests.clear()
-  while (queuedPayloads.size() > 0) {
-    appendPayload(queuedPayloads.dequeue())
+  var head = state.queuedPayloads.first()
+  // Once the refused prefix has left, an unsent suffix can use regular transport.
+  if (!head || (sendStrategy && sent && !head.retry)) {
+    cancelRetry(state)
+    state.transportStatus = TransportStatus.UP
+    state.currentBackoffTime = INITIAL_BACKOFF_TIME
   }
-  payloads.sort(function (firstPayload, secondPayload) {
-    return (
-      state.$rPayloadSequenceByPayload.get(firstPayload) -
-      state.$rPayloadSequenceByPayload.get(secondPayload)
-    )
-  })
-  payloads.forEach(function (payload) {
-    state.$rPayloadSequenceByPayload.delete(payload)
-  })
-  state.transportStatus = TransportStatus.UP
-  state.currentBackoffTime = INITIAL_BACKOFF_TIME
-  return payloads
+  if (head && sendStrategy && state.transportStatus === TransportStatus.UP) {
+    flushQueuedPayloads(state, sendStrategy, endpointUrl, reportError)
+  }
+  if (waking && currentPayload && state.queuedPayloads.removeOverflowTail(currentPayload)) {
+    queuePayload(currentPayload, state, sendStrategy, endpointUrl, reportError)
+  }
 }
 
 export function getPendingPayloadsBytesCount(state) {
@@ -549,17 +491,23 @@ export function getPendingPayloadsBytesCount(state) {
   // A retry attempt keeps the queue head until it succeeds. Its ongoing
   // request is a second reference to the same payload, not additional memory.
   state.$rOngoingRequests.forEach(function (ongoingRequest) {
-    if (
-      ongoingRequest.$rActive &&
-      ongoingRequest.$rPayloadRetainedInQueue
-    ) {
+    if (ongoingRequest.$rPayloadRetainedInQueue) {
       pendingBytesCount -= ongoingRequest.payload.bytesCount
     }
   })
   return pendingBytesCount
 }
 
-function newPayloadQueue(initialPayloads) {
+function firstValidPayload(state) {
+  var payload
+  while ((payload = state.queuedPayloads.first())) {
+    if (isPayloadValid(payload)) return payload
+    state.queuedPayloads.dequeue()
+    state.$rPendingPayloads.delete(payload)
+  }
+}
+
+function newPayloadQueue(initialPayloads, offlineCount) {
   var queue = initialPayloads || []
   var head = 0
   var initialBytesCount = 0
@@ -568,18 +516,25 @@ function newPayloadQueue(initialPayloads) {
   }
   return {
     bytesCount: initialBytesCount,
-    enqueue: function (payload) {
-      if (this.isFull()) {
+    $rOfflineCount: offlineCount || 0,
+    enqueue: function (payload, reserve) {
+      if (!reserve && this.isFull()) {
         return false
       }
       queue.push(payload)
       this.bytesCount += payload.bytesCount
       return true
     },
+    removeOverflowTail: function (payload) {
+      if (queue[queue.length - 1] !== payload ||
+          this.bytesCount - payload.bytesCount < MAX_QUEUE_BYTES_COUNT) return false
+      queue.pop()
+      this.$rOfflineCount = Math.min(this.$rOfflineCount, this.size())
+      this.bytesCount -= payload.bytesCount
+      return true
+    },
     enqueueFirst: function (payload) {
-      if (this.isFull()) {
-        return false
-      }
+      if (this.$rOfflineCount) this.$rOfflineCount++
       if (head > 0) {
         head -= 1
         queue[head] = payload
@@ -597,6 +552,7 @@ function newPayloadQueue(initialPayloads) {
       if (payload) {
         queue[head] = undefined
         head += 1
+        if (this.$rOfflineCount) this.$rOfflineCount--
         this.bytesCount -= payload.bytesCount
         if (head === queue.length) {
           queue = []

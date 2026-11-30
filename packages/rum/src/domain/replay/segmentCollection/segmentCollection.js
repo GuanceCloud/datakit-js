@@ -1,5 +1,6 @@
 import {
   ONE_SECOND,
+  SDKMap,
   LifeCycleEventType,
   isPageExitReason,
   PageExitReason,
@@ -23,11 +24,6 @@ export var SEGMENT_DURATION_LIMIT = 5 * ONE_SECOND
  * ensure that we leave room for logs, rum and potential other users
  */
 export var SEGMENT_BYTES_LIMIT = 60000
-// buildReplayPayload() exposes the compressed segment size, but sendBeacon
-// accounts for the multipart boundaries, headers, and metadata fields too.
-// Reserve a conservative envelope per segment so several small unload
-// segments cannot collectively overrun the browser's exit delivery queue.
-var SEGMENT_FORM_DATA_ESTIMATED_OVERHEAD = 2 * 1024
 var SEGMENT_PENDING_RAW_BYTES_LIMIT = 4 * 1024 * 1024
 var LOCKED_SEGMENTS_LIMIT = 12
 var REPLAY_MEMORY_BUDGET_BYTES = 48 * 1024 * 1024
@@ -114,7 +110,7 @@ export function doStartSegmentCollection(
       : SEGMENT_PENDING_RAW_BYTES_LIMIT
   var lockedSegments = []
   var memoryBudget = options.memoryBudget
-  var lockedBufferGeneration = 0
+  var firstLockedSequence = 0
   var reportedDropReasons = {}
   var lastCanvasFlushAt = -Infinity
   var canvasFlushTimeoutId
@@ -126,13 +122,10 @@ export function doStartSegmentCollection(
   var nextBaselineGeneration = 0
   var baselineGenerationStates = {}
   var transportGenerationStates = {}
-  var baselineGenerationInFlightCounts = {}
-  var pendingSegmentResultsByGeneration = {}
   var consecutiveFullSnapshotFailures = 0
   var replayRecoveryExhausted = false
   var lifecycleSubscriptionsStopped = false
-  var nextSegmentFlushSequence = 0
-  var inFlightSegmentFlushes = new Set()
+  var nextSegmentSequence = 0
   var lastAddRecordWasBackpressured = false
   var backpressuredSerializedRecordData = new WeakMap()
   var unloadingTransportLatched = false
@@ -177,7 +170,12 @@ export function doStartSegmentCollection(
   var subscribePageExited = lifeCycle.subscribe(
     LifeCycleEventType.PAGE_EXITED,
     function (pageExitEvent) {
-      if (state.$rStatus === SegmentCollectionStatus.Stopped) {
+      if (
+        state.$rStatus === SegmentCollectionStatus.Stopped ||
+        pageExitEvent.reason === PageExitReason.PAGE_TERMINATED
+      ) {
+        // Terminal pagehide refreshes the RUM View but skips Replay work.
+        // DOM/Canvas preparation and Replay encoding are too late here.
         return
       }
       prepareRecordsBeforePageExit(pageExitEvent)
@@ -186,7 +184,7 @@ export function doStartSegmentCollection(
         state.$rLocked &&
         pageExitEvent.reason === PageExitReason.UNLOADING
       ) {
-        lockedBufferGeneration += 1
+        firstLockedSequence = nextSegmentSequence + 1
         lockedSegments = []
       }
       flushSegment(pageExitEvent.reason)
@@ -288,12 +286,10 @@ export function doStartSegmentCollection(
     replayRecoveryExhausted = true
     clearReplayResetNeeded()
     clearCanvasFlushTimeout()
-    lockedBufferGeneration += 1
+    firstLockedSequence = nextSegmentSequence + 1
     lockedSegments = []
     baselineGenerationStates = {}
     transportGenerationStates = {}
-    baselineGenerationInFlightCounts = {}
-    pendingSegmentResultsByGeneration = {}
     if (state.$rStatus === SegmentCollectionStatus.SegmentPending) {
       // A dependent segment can already exist when the asynchronous failure
       // of the third replacement baseline arrives. Finalize-discard its
@@ -319,7 +315,6 @@ export function doStartSegmentCollection(
   ) {
     if (baselineGeneration > 0) {
       baselineGenerationStates[baselineGeneration] = 'invalid'
-      delete pendingSegmentResultsByGeneration[baselineGeneration]
     }
     if (baselineGeneration !== activeBaselineGeneration) {
       tryCleanupBaselineGeneration(baselineGeneration)
@@ -339,34 +334,12 @@ export function doStartSegmentCollection(
     markReplayResetNeeded(reason, true)
   }
 
-  function retainBaselineGeneration(baselineGeneration) {
-    if (baselineGeneration <= 0) {
-      return
-    }
-    baselineGenerationInFlightCounts[baselineGeneration] =
-      (baselineGenerationInFlightCounts[baselineGeneration] || 0) + 1
-  }
-
-  function releaseBaselineGeneration(baselineGeneration) {
-    if (
-      baselineGeneration <= 0 ||
-      !baselineGenerationInFlightCounts[baselineGeneration]
-    ) {
-      return
-    }
-    baselineGenerationInFlightCounts[baselineGeneration] -= 1
-    if (!baselineGenerationInFlightCounts[baselineGeneration]) {
-      delete baselineGenerationInFlightCounts[baselineGeneration]
-    }
-    tryCleanupBaselineGeneration(baselineGeneration)
-  }
-
   function tryCleanupBaselineGeneration(baselineGeneration) {
     if (
       baselineGeneration <= 0 ||
       baselineGeneration === activeBaselineGeneration ||
-      baselineGenerationInFlightCounts[baselineGeneration] ||
-      pendingSegmentResultsByGeneration[baselineGeneration]
+      (transportGenerationStates[baselineGeneration] &&
+        transportGenerationStates[baselineGeneration].$rPendingFlushes.size)
     ) {
       return
     }
@@ -376,7 +349,10 @@ export function doStartSegmentCollection(
 
   function getTransportGenerationState(baselineGeneration) {
     if (!transportGenerationStates[baselineGeneration]) {
-      transportGenerationStates[baselineGeneration] = { $rValid: true }
+      transportGenerationStates[baselineGeneration] = {
+        $rFirstDroppedSequence: Infinity,
+        $rPendingFlushes: new SDKMap()
+      }
     }
     return transportGenerationStates[baselineGeneration]
   }
@@ -403,21 +379,9 @@ export function doStartSegmentCollection(
       }
       drainRetryPayloadsForUnload()
     }
-    inFlightSegmentFlushes.forEach(function (transport) {
-      transport.$rExit = exitState
-    })
-    // A dependent segment can finish encoding before its Full Snapshot and is
-    // then removed from inFlightSegmentFlushes while waiting for the baseline
-    // generation to be confirmed. Preserve the page-exit transport intent on
-    // those completed results as well. UNLOADING still uses the shared latch
-    // and aggregate delivery budget in sendSegment().
-    Object.keys(pendingSegmentResultsByGeneration).forEach(function (
-      baselineGeneration
-    ) {
-      pendingSegmentResultsByGeneration[baselineGeneration].forEach(function (
-        segmentResult
-      ) {
-        segmentResult.$rExit = exitState
+    Object.keys(transportGenerationStates).forEach(function (generation) {
+      transportGenerationStates[generation].$rPendingFlushes.forEach(function (transport) {
+        transport.$rExit = exitState
       })
     })
   }
@@ -435,29 +399,30 @@ export function doStartSegmentCollection(
       return
     }
     unloadingRetryPayloadsDrained = true
-    if (typeof httpRequest.$rDrainOnExit !== 'function') {
-      return
-    }
+    flushOnUnload()
+  }
 
-    var deliveryResult = httpRequest.$rDrainOnExit(
-      unloadingDeliveryBytesRemaining
-    )
-    if (
-      deliveryResult &&
-      typeof deliveryResult.$rBytesCount === 'number' &&
-      isFinite(deliveryResult.$rBytesCount) &&
-      deliveryResult.$rBytesCount >= 0
-    ) {
-      unloadingDeliveryBytesRemaining = Math.max(
-        unloadingDeliveryBytesRemaining - deliveryResult.$rBytesCount,
-        0
-      )
-      if (deliveryResult.$rAllPayloadsSent === false) {
-        // Replay segments are ordered. If an older queued payload does not fit,
-        // no current tail may overtake it.
-        unloadingDeliveryBudgetExhausted = true
+  function flushOnUnload(payload, estimatedBytes) {
+    var usedBytes
+    if (httpRequest.$rFlushOnExit) {
+      usedBytes = httpRequest.$rFlushOnExit(unloadingDeliveryBytesRemaining, payload)
+    } else {
+      // Older injected transports can reject a suffix instead of retaining it.
+      var result
+      if (payload) result = httpRequest.sendOnExit(payload, unloadingDeliveryBytesRemaining)
+      else if (httpRequest.$rDrainOnExit) result = httpRequest.$rDrainOnExit(unloadingDeliveryBytesRemaining)
+      if (result && typeof result.$rBytesCount === 'number' && isFinite(result.$rBytesCount) && result.$rBytesCount >= 0) {
+        usedBytes = result.$rBytesCount
+        var refused = payload ? !result.$rCurrentPayloadSent : result.$rAllPayloadsSent === false
+        if (refused && !result.$rPending && !result.$rUnconfirmed) {
+          unloadingDeliveryBudgetExhausted = true
+          if (payload) reportDroppedRecord('page_exit_delivery_budget', estimatedBytes)
+        }
+      } else {
+        usedBytes = estimatedBytes || 0
       }
     }
+    unloadingDeliveryBytesRemaining = Math.max(0, unloadingDeliveryBytesRemaining - usedBytes)
   }
 
   function flushPendingSegmentEncodingsForUnload(flushReason) {
@@ -467,14 +432,10 @@ export function doStartSegmentCollection(
     )
   }
 
-  function removeInFlightSegmentFlush(transport) {
-    inFlightSegmentFlushes.delete(transport)
-  }
-
   function handlePermanentTransportDrop(segmentResult, reason) {
-    // Invalidate the transport chain even after the recorder itself stopped;
-    // older queued dependents must never be promoted past the missing segment.
-    segmentResult.$rTransportGeneration.$rValid = false
+    // Keep earlier segments valid even if they are still encoding or queued.
+    var generation = segmentResult.$rTransportGeneration
+    generation.$rFirstDroppedSequence = Math.min(generation.$rFirstDroppedSequence, segmentResult.$rSequence)
     if (
       state.$rStatus === SegmentCollectionStatus.Stopped ||
       replayRecoveryExhausted
@@ -483,16 +444,16 @@ export function doStartSegmentCollection(
     }
     var dropReason = 'transport_' + reason
     reportDroppedRecord(dropReason, 0)
-    // Once a segment is permanently rejected, every later incremental in its
-    // generation may depend on replay state the player will never receive.
-    // Retire the generation and gate admission until a replacement Full
-    // Snapshot establishes a new chain. A transport failure is not evidence
-    // that Full Snapshot serialization itself is permanently broken.
-    failBaselineGeneration(segmentResult.$rGeneration, dropReason, false)
-    scheduleReplayResetNotification()
+    if (segmentResult.$rGeneration === activeBaselineGeneration) {
+      markReplayResetNeeded(dropReason, true)
+    }
   }
 
   function sendSegment(segmentResult) {
+    function isValid() {
+      return segmentResult.$rSequence < segmentResult.$rTransportGeneration.$rFirstDroppedSequence
+    }
+    if (!isValid()) return
     const metadata = segmentResult.$rMetadata
     const encoderResult = segmentResult.$rEncoder
     if (
@@ -514,38 +475,17 @@ export function doStartSegmentCollection(
       !segmentResult.$rRegular &&
       (segmentResult.$rExit === true ||
         unloadingTransportLatched)
-    var estimatedDeliveryBytesCount =
-      encoderResult.outputBytesCount +
-      SEGMENT_FORM_DATA_ESTIMATED_OVERHEAD
-    if (shouldUseExitTransport && unloadingTransportLatched) {
-      if (
-        unloadingDeliveryBudgetExhausted ||
-        estimatedDeliveryBytesCount > unloadingDeliveryBytesRemaining
-      ) {
-        unloadingDeliveryBudgetExhausted = true
-        reportDroppedRecord(
-          'page_exit_delivery_budget',
-          estimatedDeliveryBytesCount
-        )
-        return
-      }
+    var payload = buildReplayPayload(encoderResult.output, metadata, encoderResult.rawBytesCount)
+    var estimatedDeliveryBytesCount = payload.$rExitBytesCount
+    if (shouldUseExitTransport && unloadingTransportLatched && unloadingDeliveryBudgetExhausted) {
+      reportDroppedRecord('page_exit_delivery_budget', estimatedDeliveryBytesCount)
+      return
     }
 
-    var payload = buildReplayPayload(
-      encoderResult.output,
-      metadata,
-      encoderResult.rawBytesCount
-    )
-    payload.$rExitBytesCount = estimatedDeliveryBytesCount
     payload.$rEnforceOrder = true
-    payload.$rKeepalive = Boolean(
-      !shouldUseExitTransport &&
-        segmentResult.$rExit === PageExitReason.HIDDEN &&
-        estimatedDeliveryBytesCount <= SEGMENT_BYTES_LIMIT
-    )
-    payload.$rIsValid = function () {
-      return segmentResult.$rTransportGeneration.$rValid
-    }
+    payload.$rPageHidden = !shouldUseExitTransport && segmentResult.$rExit === PageExitReason.HIDDEN
+    payload.$rKeepalive = payload.$rPageHidden && estimatedDeliveryBytesCount <= SEGMENT_BYTES_LIMIT
+    payload.$rIsValid = isValid
     payload.$rOnPermanentDrop = function (reason) {
       handlePermanentTransportDrop(segmentResult, reason)
     }
@@ -554,38 +494,10 @@ export function doStartSegmentCollection(
     // generation metadata.
     segmentResult.$rEncoder = undefined
 
-    if (shouldUseExitTransport) {
-      var exitDeliveryResult = httpRequest.sendOnExit(
-        payload,
-        unloadingTransportLatched
-          ? unloadingDeliveryBytesRemaining
-          : undefined
-      )
-      if (unloadingTransportLatched) {
-        if (
-          exitDeliveryResult &&
-          typeof exitDeliveryResult.$rBytesCount === 'number' &&
-          isFinite(exitDeliveryResult.$rBytesCount) &&
-          exitDeliveryResult.$rBytesCount >= 0
-        ) {
-          unloadingDeliveryBytesRemaining = Math.max(
-            unloadingDeliveryBytesRemaining -
-              exitDeliveryResult.$rBytesCount,
-            0
-          )
-          if (!exitDeliveryResult.$rCurrentPayloadSent) {
-            unloadingDeliveryBudgetExhausted = true
-            reportDroppedRecord(
-              'page_exit_delivery_budget',
-              estimatedDeliveryBytesCount
-            )
-          }
-        } else {
-          // Preserve compatibility with injected transports that predate the
-          // aggregate-budget result contract.
-          unloadingDeliveryBytesRemaining -= estimatedDeliveryBytesCount
-        }
-      }
+    if (shouldUseExitTransport && unloadingTransportLatched) {
+      flushOnUnload(payload, estimatedDeliveryBytesCount)
+    } else if (shouldUseExitTransport) {
+      httpRequest.sendOnExit(payload)
     } else {
       httpRequest.send(payload)
     }
@@ -600,19 +512,11 @@ export function doStartSegmentCollection(
       // A valid replacement snapshot clears the reset before delivery.
       return
     }
+    if (segmentResult.$rMetadata.has_full_snapshot) {
+      firstLockedSequence = segmentResult.$rSequence
+      lockedSegments = []
+    }
     lockedSegments.push(segmentResult)
-
-    var latestFullSnapshotIndex = -1
-    for (var index = lockedSegments.length - 1; index >= 0; index -= 1) {
-      if (lockedSegments[index].$rMetadata.has_full_snapshot) {
-        latestFullSnapshotIndex = index
-        break
-      }
-    }
-
-    if (latestFullSnapshotIndex > 0) {
-      lockedSegments.splice(0, latestFullSnapshotIndex)
-    }
 
     if (
       lockedSegments.length > LOCKED_SEGMENTS_LIMIT ||
@@ -624,7 +528,7 @@ export function doStartSegmentCollection(
       // deleting a middle segment can leave later records referencing nodes the
       // player never received. Retire the whole lock generation and admit no
       // more incrementals until a replacement full snapshot starts a new chain.
-      lockedBufferGeneration += 1
+      firstLockedSequence = nextSegmentSequence + 1
       lockedSegments = []
       markReplayResetNeeded('locked_buffer_capacity')
       // Records already admitted to the current segment still belong to the
@@ -683,7 +587,7 @@ export function doStartSegmentCollection(
       return
     }
     if (
-      segmentResult.$rLockGeneration !== lockedBufferGeneration ||
+      segmentResult.$rSequence < firstLockedSequence ||
       segmentResult.$rReason === 'buffer_checkout' ||
       segmentResult.$rReason === 'stop' ||
       segmentResult.$rReason === PageExitReason.UNLOADING
@@ -699,13 +603,6 @@ export function doStartSegmentCollection(
     }
   }
 
-  function retainPendingSegmentResult(baselineGeneration, segmentResult) {
-    if (!pendingSegmentResultsByGeneration[baselineGeneration]) {
-      pendingSegmentResultsByGeneration[baselineGeneration] = []
-    }
-    pendingSegmentResultsByGeneration[baselineGeneration].push(segmentResult)
-  }
-
   function confirmBaselineGeneration(baselineGeneration, segmentResult) {
     if (
       replayRecoveryExhausted ||
@@ -718,21 +615,13 @@ export function doStartSegmentCollection(
       baselineGeneration === activeBaselineGeneration &&
       (!replayResetNeeded ||
         !segmentResult.$rLocked ||
-        segmentResult.$rLockGeneration === lockedBufferGeneration)
+        segmentResult.$rSequence >= firstLockedSequence)
     ) {
       consecutiveFullSnapshotFailures = 0
       clearReplayResetNeeded()
     }
 
     deliverSegmentResult(segmentResult)
-    var pendingSegmentResults =
-      pendingSegmentResultsByGeneration[baselineGeneration] || []
-    delete pendingSegmentResultsByGeneration[baselineGeneration]
-    pendingSegmentResults.sort(function (first, second) {
-      return first.$rSequence - second.$rSequence
-    })
-    pendingSegmentResults.forEach(deliverSegmentResult)
-    tryCleanupBaselineGeneration(baselineGeneration)
   }
 
   function handleSuccessfulSegment(baselineGeneration, segmentResult) {
@@ -748,9 +637,8 @@ export function doStartSegmentCollection(
     var baselineState = baselineGenerationStates[baselineGeneration]
     if (baselineState === 'confirmed') {
       deliverSegmentResult(segmentResult)
-    } else if (baselineState === 'pending') {
-      retainPendingSegmentResult(baselineGeneration, segmentResult)
     } else if (
+      baselineState !== 'invalid' &&
       baselineGeneration === activeBaselineGeneration &&
       !replayRecoveryExhausted
     ) {
@@ -781,7 +669,6 @@ export function doStartSegmentCollection(
   function handleFlushedSegment(
     flushReason,
     wasLocked,
-    lockedGeneration,
     baselineGeneration,
     metadata,
     encoderResult,
@@ -791,14 +678,16 @@ export function doStartSegmentCollection(
     if (replayRecoveryExhausted) {
       return
     }
+    const generation = getTransportGenerationState(baselineGeneration)
+    if (transport.$rSequence >= generation.$rFirstDroppedSequence) return
     if (encoderResult.error) {
+      generation.$rFirstDroppedSequence = transport.$rSequence
       reportDroppedRecord('encoder_error', 0)
-      failBaselineGeneration(
-        baselineGeneration,
-        'encoder_error',
-        metadata.has_full_snapshot
-      )
-      scheduleReplayResetNotification()
+      if (metadata.has_full_snapshot) {
+        failBaselineGeneration(baselineGeneration, 'encoder_error', true)
+      } else if (baselineGeneration === activeBaselineGeneration) {
+        markReplayResetNeeded('encoder_error', true)
+      }
       return
     }
     // SEGMENT_BYTES_LIMIT is a rolling target and a beacon budget, not a hard
@@ -813,18 +702,14 @@ export function doStartSegmentCollection(
       $rReason: flushReason,
       $rExit: transport.$rExit,
       $rLocked: wasLocked,
-      $rLockGeneration: lockedGeneration,
       $rGeneration: baselineGeneration,
-      $rTransportGeneration: getTransportGenerationState(
-        baselineGeneration
-      ),
+      $rTransportGeneration: generation,
       $rSequence: transport.$rSequence
     }
     if (__BUILD_ENV__REPLAY_DEBUG_ENABLED__) {
       segmentResult.$rCounts = recordCountsByType
     }
     handleSuccessfulSegment(baselineGeneration, segmentResult)
-    scheduleReplayResetNotification()
   }
 
   function flushSegment(flushReason, callback, isStopping) {
@@ -857,42 +742,38 @@ export function doStartSegmentCollection(
     if (state.$rStatus === SegmentCollectionStatus.SegmentPending) {
       const segmentState = state
       const wasLocked = segmentState.$rLocked
-      const lockedGeneration = segmentState.$rLockGeneration
       const baselineGeneration = state.$rGeneration
       const transport = {
         $rExit:
           flushReason === PageExitReason.HIDDEN
             ? PageExitReason.HIDDEN
             : isPageExitReason(flushReason),
-        $rSequence: ++nextSegmentFlushSequence
+        $rSequence: segmentState.$rSequence
       }
       clearTimeout(state.$rExpiration)
       resetState(isStopping ? 'stop' : flushReason)
       if (!segmentState.$rSegment.isEmpty()) {
-        inFlightSegmentFlushes.add(transport)
-        retainBaselineGeneration(baselineGeneration)
-        segmentState.$rSegment.flush(function (
-          metadata,
-          encoderResult,
-          recordCountsByType
-        ) {
-          removeInFlightSegmentFlush(transport)
-          try {
-            handleFlushedSegment(
-              flushReason,
-              wasLocked,
-              lockedGeneration,
-              baselineGeneration,
-              metadata,
-              encoderResult,
-              recordCountsByType,
-              transport
-            )
-          } finally {
-            releaseBaselineGeneration(baselineGeneration)
+        const pending = getTransportGenerationState(baselineGeneration).$rPendingFlushes
+        pending.set(transport.$rSequence, transport)
+        segmentState.$rSegment.flush(function (metadata, encoderResult, recordCountsByType) {
+          transport.$rFinish = function () {
+            handleFlushedSegment(flushReason, wasLocked, baselineGeneration,
+              metadata, encoderResult, recordCountsByType, transport)
+            // Even a discarded suffix can release the last pending raw bytes.
+            scheduleReplayResetNotification()
+            if (callback) callback()
           }
-          if (callback) {
-            callback()
+          // A dependent encoding may finish first. Release completed entries
+          // in capture order; independent snapshots have their own generation.
+          const entries = pending.values()
+          let head
+          try {
+            while ((head = entries.next().value) && head.$rFinish) {
+              pending.delete(head.$rSequence)
+              head.$rFinish()
+            }
+          } finally {
+            tryCleanupBaselineGeneration(baselineGeneration)
           }
         })
         return
@@ -921,7 +802,7 @@ export function doStartSegmentCollection(
         creationReason: state.$rNextReason
       }),
       $rLocked: state.$rLocked,
-      $rLockGeneration: lockedBufferGeneration,
+      $rSequence: ++nextSegmentSequence,
       $rGeneration: activeBaselineGeneration,
       $rHasSnapshot: false,
       $rMandatoryRecoveryHold: mandatoryRecoveryPending,
@@ -1356,13 +1237,11 @@ export function doStartSegmentCollection(
         } else {
           flushSegment('encoder_backpressure')
         }
-        // See the synchronous incremental rejection rationale above. Full
-        // snapshots and non-incremental baseline records retain the existing
-        // recovery semantics.
-        if (
-          record.type !== RecordType.IncrementalSnapshot &&
-          !isTimeAnchor
-        ) {
+        // Later records may be waiting behind a large FullSnapshot write.
+        // Their temporary rejection must not invalidate that already-admitted
+        // baseline. The recorder retries them after the encoder drains;
+        // Meta/Focus within an atomic baseline use rejectBaselineTransaction.
+        if (record.type === RecordType.FullSnapshot) {
           failBaselineGeneration(
             addResult.$rGeneration,
             record.type === RecordType.FullSnapshot
@@ -1426,7 +1305,7 @@ export function doStartSegmentCollection(
         return false
       }
       bufferCheckoutPending = true
-      lockedBufferGeneration += 1
+      firstLockedSequence = nextSegmentSequence + 1
       lockedSegments = []
       var callbackWasInvoked = false
       flushSegment('buffer_checkout', function () {
@@ -1465,7 +1344,7 @@ export function doStartSegmentCollection(
       }
     },
     stop: function (flushReason) {
-      lockedBufferGeneration += 1
+      firstLockedSequence = nextSegmentSequence + 1
       lockedSegments = []
       bufferCheckoutPending = false
       clearCanvasFlushTimeout()
